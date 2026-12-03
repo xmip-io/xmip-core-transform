@@ -39,7 +39,7 @@ serde_json = { version = "1", optional = true }
 # and Kernel carry the snapshot's thread entry). The version xmip-core, the
 # runtime and secret already build, so nothing new is compiled.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = [
+windows-sys = { version = "0.101", optional = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Diagnostics_Debug",
