@@ -3,7 +3,7 @@ name = "xmip-core-transform"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transform"
+repository = "https://github.com/xmip-io/xmip-core-transform"
 description = "Transformation: one Message's content into a new Message's, by the standard transform units, streamed."
 
 [lib]
