@@ -14,6 +14,10 @@
 //! code and its dependencies come with the default feature `units`, so the
 //! configuration knows the standard units without linking them.
 
+// Convert walks content a Party sent, as XML, JSON or CSV: no sum on it
+// and no index into it is unchecked (rust-design rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 pub mod declaration;
 
 #[cfg(feature = "units")]

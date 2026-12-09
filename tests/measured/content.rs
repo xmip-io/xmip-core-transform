@@ -1,7 +1,8 @@
 //! What Convert is carried with: content made as it is read, a sink that
 //! counts it, the settings given, an empty Message and the cases carried.
 //! The bounded-memory test (`tests/bounded.rs`) and the module's timing
-//! program both drive it; shared, not copied.
+//! program both drive it; shared, not copied, and mounted by each as test
+//! code (`#[cfg(test)]`).
 
 use std::io::{self, Read, Write};
 
@@ -9,7 +10,7 @@ use xcore::settings::Given;
 
 /// Content made as it is read: a head, `count` repetitions of a body, a
 /// foot; the body's `#` is the repetition's number.
-pub struct Made {
+pub(crate) struct Made {
     body: &'static str,
     foot: &'static str,
     count: u64,
@@ -18,7 +19,12 @@ pub struct Made {
 }
 
 impl Made {
-    pub fn new(head: &'static str, body: &'static str, foot: &'static str, count: u64) -> Self {
+    pub(crate) fn new(
+        head: &'static str,
+        body: &'static str,
+        foot: &'static str,
+        count: u64,
+    ) -> Self {
         Self {
             body,
             foot,
@@ -48,9 +54,9 @@ impl Read for Made {
 
 /// What was written, counted and summed, never kept.
 #[derive(Default, Debug, PartialEq, Eq)]
-pub struct Sink {
-    pub length: u64,
-    pub sum: u64,
+pub(crate) struct Sink {
+    pub(crate) length: u64,
+    pub(crate) sum: u64,
 }
 
 impl Write for Sink {
@@ -67,14 +73,14 @@ impl Write for Sink {
     }
 }
 
-pub fn given(settings: &[(&str, &str)]) -> Vec<(String, Given)> {
+pub(crate) fn given(settings: &[(&str, &str)]) -> Vec<(String, Given)> {
     settings
         .iter()
         .map(|(name, value)| ((*name).to_string(), Given::Text((*value).to_string())))
         .collect()
 }
 
-pub fn nothing() -> message::Message {
+pub(crate) fn nothing() -> message::Message {
     message::Message::received(
         xcore::MessageId::new(1),
         Vec::new(),
@@ -84,11 +90,11 @@ pub fn nothing() -> message::Message {
 }
 
 /// A conversion carried there and back.
-pub struct Case {
-    pub what: &'static str,
-    pub made: fn(u64) -> Made,
-    pub there: &'static [(&'static str, &'static str)],
-    pub back: &'static [(&'static str, &'static str)],
+pub(crate) struct Case {
+    pub(crate) what: &'static str,
+    pub(crate) made: fn(u64) -> Made,
+    pub(crate) there: &'static [(&'static str, &'static str)],
+    pub(crate) back: &'static [(&'static str, &'static str)],
 }
 
 const XML_HEAD: &str = "<Orders>";
@@ -97,7 +103,7 @@ const XML_BODY: &str =
 const CSV_HEAD: &str = "id,customer,total\r\n";
 const CSV_BODY: &str = "#,\"Jane, Co\",12.50\r\n";
 
-pub const CASES: &[Case] = &[
+pub(crate) const CASES: &[Case] = &[
     Case {
         what: "XML to JSON and back",
         made: |count| Made::new(XML_HEAD, XML_BODY, "</Orders>", count),

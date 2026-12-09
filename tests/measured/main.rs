@@ -10,6 +10,8 @@
 //!   millisecond, over the cases `tests/bounded.rs` carries (`content.rs`,
 //!   shared).
 
+// Test code, so the allowances tests have reach the cases it builds.
+#[cfg(test)]
 mod content;
 
 use std::time::{Duration, Instant};

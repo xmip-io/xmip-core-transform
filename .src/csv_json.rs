@@ -30,7 +30,8 @@ pub(crate) fn convert(
     output: &mut dyn Write,
 ) -> Result<(), TransformError> {
     let mut names: Option<Vec<String>> = None;
-    let mut written = 0usize;
+    let mut written = false;
+    // The record written, kept between records and grown to the longest.
     let mut line = Vec::new();
     put(output, b"[")?;
     let walked = delimited.read_records(input, CHUNK, |bytes, record| {
@@ -43,14 +44,14 @@ pub(crate) fn convert(
             return Ok(());
         }
         line.clear();
-        if written > 0 {
+        if written {
             line.push(b',');
         }
         match &names {
             Some(names) => named(&mut line, names, &fields, record.number)?,
-            None => listed(&mut line, &fields),
+            None => listed(&mut line, &fields)?,
         }
-        written += 1;
+        written = true;
         put(output, &line)
     });
     match walked {
@@ -85,10 +86,17 @@ fn fields(
         .fields
         .iter()
         .map(|range| {
-            String::from_utf8(delimited.unquote(&bytes[range.clone()])).map_err(|_| {
+            let field = bytes.get(range.clone()).ok_or_else(|| {
                 refused(format!(
-                    "record {} holds a field that is not UTF-8",
+                    "record {} names a field outside the bytes read",
                     record.number
+                ))
+            })?;
+            String::from_utf8(delimited.unquote(field)).map_err(|failed| {
+                refused(format!(
+                    "record {} holds a field that is not UTF-8: {}",
+                    record.number,
+                    failed.utf8_error()
                 ))
             })
         })
@@ -113,21 +121,22 @@ fn named(
         if index > 0 {
             line.push(b',');
         }
-        json_string(line, name);
+        json_string(line, name)?;
         line.push(b':');
-        json_string(line, field);
+        json_string(line, field)?;
     }
     line.push(b'}');
     Ok(())
 }
 
-fn listed(line: &mut Vec<u8>, fields: &[String]) {
+fn listed(line: &mut Vec<u8>, fields: &[String]) -> Result<(), TransformError> {
     line.push(b'[');
     for (index, field) in fields.iter().enumerate() {
         if index > 0 {
             line.push(b',');
         }
-        json_string(line, field);
+        json_string(line, field)?;
     }
     line.push(b']');
+    Ok(())
 }

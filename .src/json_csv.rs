@@ -6,16 +6,19 @@
 //! array — is refused in words, never dropped.
 //!
 //! The JSON is read through `serde_json`'s reader one item at a time: what
-//! is held is one record.
+//! is held is one record, its names and values written into one buffer
+//! kept between records.
 
 use std::borrow::Cow;
-use std::fmt;
+use std::fmt::{self, NumBuffer, Write as _};
 use std::io::{BufRead, Write};
+use std::ops::Range;
 
 use message::record::Delimited;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::TransformError;
+use crate::convert::{keep, kept};
 use crate::declaration::CONVERT as NAME;
 
 /// What the step says of the CSV written.
@@ -44,6 +47,8 @@ pub(crate) fn convert(
         output,
         line: Vec::new(),
         number: 0,
+        item: Item::default(),
+        fields: Vec::new(),
     };
     (&mut records)
         .deserialize(&mut reading)
@@ -65,6 +70,28 @@ struct Records<'a, 'c> {
     /// The record written, kept between records.
     line: Vec<u8>,
     number: usize,
+    /// The item read, kept between items.
+    item: Item,
+    /// Where each column's field lies in the item's texts, in the columns'
+    /// order, kept between items.
+    fields: Vec<Range<usize>>,
+}
+
+/// One item as it was read: its members' names, where it is an object, and
+/// its values, written one after another into `texts`.
+#[derive(Default)]
+struct Item {
+    texts: String,
+    names: Vec<Range<usize>>,
+    values: Vec<Range<usize>>,
+}
+
+impl Item {
+    fn clear(&mut self) {
+        self.texts.clear();
+        self.names.clear();
+        self.values.clear();
+    }
 }
 
 /// One record of `fields` written as `delimited` cuts it, through `line`.
@@ -83,7 +110,7 @@ fn write<'f, E: de::Error>(
 
 impl Records<'_, '_> {
     fn row<E: de::Error>(&mut self, row: Row) -> Result<(), E> {
-        self.number += 1;
+        self.number = self.number.saturating_add(1);
         let Self {
             delimited,
             header,
@@ -91,21 +118,34 @@ impl Records<'_, '_> {
             output,
             line,
             number,
+            item,
+            fields,
         } = self;
         let output: &mut dyn Write = &mut **output;
+        let texts = item.texts.as_str();
         match row {
-            Row::Listed(fields) => {
-                write(*delimited, line, output, fields.iter().map(String::as_str))
-            }
-            Row::Named(members) => {
+            Row::Listed => write(
+                *delimited,
+                line,
+                output,
+                item.values.iter().map(|value| kept(texts, value)),
+            ),
+            Row::Named => {
                 let names = named.get_or_insert_with(|| {
-                    Cow::Owned(members.iter().map(|(name, _)| name.clone()).collect())
+                    Cow::Owned(
+                        item.names
+                            .iter()
+                            .map(|name| kept(texts, name).to_owned())
+                            .collect(),
+                    )
                 });
                 if *number == 1 && *header {
                     write(*delimited, line, output, names.iter().map(String::as_str))?;
                 }
-                let mut fields = vec![""; names.len()];
-                for (name, value) in &members {
+                fields.clear();
+                fields.resize(names.len(), 0..0);
+                for (name, value) in item.names.iter().zip(&item.values) {
+                    let name = kept(texts, name);
                     let at = names
                         .iter()
                         .position(|column| column == name)
@@ -114,9 +154,17 @@ impl Records<'_, '_> {
                                 "item {number} holds '{name}', which no column names"
                             ))
                         })?;
-                    fields[at] = value;
+                    // A field for each column, so every column has its own.
+                    if let Some(field) = fields.get_mut(at) {
+                        field.clone_from(value);
+                    }
                 }
-                write(*delimited, line, output, fields)
+                write(
+                    *delimited,
+                    line,
+                    output,
+                    fields.iter().map(|field| kept(texts, field)),
+                )
             }
         }
     }
@@ -138,29 +186,33 @@ impl<'de> Visitor<'de> for &mut Records<'_, '_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
-        while let Some(row) = items.next_element::<Row>()? {
+        while let Some(row) = items.next_element_seed(ReadItem(&mut self.item))? {
             self.row::<A::Error>(row)?;
         }
         Ok(())
     }
 }
 
-/// One item: a flat object's members in their order, or an array's
-/// values.
+/// What one item was: a flat object, or an array of values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
-    Named(Vec<(String, String)>),
-    Listed(Vec<String>),
+    Named,
+    Listed,
 }
 
-impl<'de> de::Deserialize<'de> for Row {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(RowVisitor)
+/// One item read into the item kept between items.
+struct ReadItem<'i>(&'i mut Item);
+
+impl<'de> DeserializeSeed<'de> for ReadItem<'_> {
+    type Value = Row;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Row, D::Error> {
+        self.0.clear();
+        deserializer.deserialize_any(self)
     }
 }
 
-struct RowVisitor;
-
-impl<'de> Visitor<'de> for RowVisitor {
+impl<'de> Visitor<'de> for ReadItem<'_> {
     type Value = Row;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -168,62 +220,93 @@ impl<'de> Visitor<'de> for RowVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Row, A::Error> {
-        let mut members = Vec::new();
-        while let Some(name) = map.next_key::<String>()? {
-            let value = map.next_value::<Field>()?;
-            members.push((name, value.0));
+        let Item {
+            texts,
+            names,
+            values,
+        } = self.0;
+        while let Some(name) = map.next_key_seed(Name(texts))? {
+            let value = map.next_value_seed(Field(texts))?;
+            names.push(name);
+            values.push(value);
         }
-        Ok(Row::Named(members))
+        Ok(Row::Named)
     }
 
-    fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<Row, A::Error> {
-        let mut fields = Vec::new();
-        while let Some(value) = values.next_element::<Field>()? {
-            fields.push(value.0);
+    fn visit_seq<A: SeqAccess<'de>>(self, mut read: A) -> Result<Row, A::Error> {
+        let Item { texts, values, .. } = self.0;
+        while let Some(value) = read.next_element_seed(Field(texts))? {
+            values.push(value);
         }
-        Ok(Row::Listed(fields))
+        Ok(Row::Listed)
     }
 }
 
-/// A value one field holds.
-struct Field(String);
+/// A member's name, written into the item's texts.
+struct Name<'t>(&'t mut String);
 
-impl<'de> de::Deserialize<'de> for Field {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(FieldVisitor)
+impl<'de> DeserializeSeed<'de> for Name<'_> {
+    type Value = Range<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_str(self)
     }
 }
 
-struct FieldVisitor;
+impl Visitor<'_> for Name<'_> {
+    type Value = Range<usize>;
 
-impl Visitor<'_> for FieldVisitor {
-    type Value = Field;
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a member's name")
+    }
+
+    fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
+        Ok(keep(self.0, name))
+    }
+}
+
+/// A value one field holds, written into the item's texts as the field's
+/// text.
+struct Field<'t>(&'t mut String);
+
+impl<'de> DeserializeSeed<'de> for Field<'_> {
+    type Value = Range<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl Visitor<'_> for Field<'_> {
+    type Value = Range<usize>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("text, a number, a boolean or null, which a field holds")
     }
 
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Field, E> {
-        Ok(Field(text.to_string()))
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        Ok(keep(self.0, text))
     }
 
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Field, E> {
-        Ok(Field(value.to_string()))
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(keep(self.0, if value { "true" } else { "false" }))
     }
 
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Field, E> {
-        Ok(Field(value.to_string()))
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(keep(self.0, value.format_into(&mut NumBuffer::new())))
     }
 
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Field, E> {
-        Ok(Field(value.to_string()))
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(keep(self.0, value.format_into(&mut NumBuffer::new())))
     }
 
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Field, E> {
-        Ok(Field(value.to_string()))
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        let start = self.0.len();
+        write!(self.0, "{value}").map_err(E::custom)?;
+        Ok(start..self.0.len())
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Field, E> {
-        Ok(Field(String::new()))
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(keep(self.0, ""))
     }
 }

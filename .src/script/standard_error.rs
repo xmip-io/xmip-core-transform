@@ -10,8 +10,11 @@
 //! The drain ends when the pipe does, which is when every process holding
 //! its writing end has ended: a process the script started inherits it, so
 //! the runtime's whole tree is ended before the drain is joined
-//! (`process_tree`).
+//! (`process_tree`). The drain is joined where its last words are asked,
+//! and a drain that panicked is told there; dropped, it is let go to end
+//! with its pipe, never waited for (a drop neither blocks nor fails).
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex};
@@ -19,13 +22,17 @@ use std::thread::JoinHandle;
 
 use xcore::lock::Locked;
 
+use crate::TransformError;
+
 /// How much of what a runtime said is kept: the last 64 KiB.
 const KEPT: usize = 64 * 1024;
 
 /// What one read takes from the pipe at most.
 const PIECE: usize = 8 * 1024;
 
-/// A runtime's standard error and the one thread draining it.
+/// A runtime's standard error and the one thread draining it. Dropped
+/// without its last words asked, the drain is let go: it ends with its
+/// pipe once the runtime's tree has ended.
 pub(super) struct StandardError {
     tail: Arc<Mutex<Tail>>,
     drain: Option<JoinHandle<()>>,
@@ -50,12 +57,12 @@ impl StandardError {
 
     /// What the runtime said last, read once its standard error has ended,
     /// so it is asked once the runtime is reaped. The bytes dropped before
-    /// the last 64 KiB are counted, in words, in front of them.
+    /// the last 64 KiB are counted, in words, in front of them; a drain
+    /// that panicked says so after what it kept.
     pub(super) fn last_words(&mut self) -> String {
-        self.join();
-        let mut tail = self.tail.locked();
-        let dropped = tail.dropped;
-        let kept = tail.kept.make_contiguous();
+        let stopped = self.stop();
+        let Tail { mut kept, dropped } = std::mem::take(&mut *self.tail.locked());
+        let kept = kept.make_contiguous();
         // Where bytes were dropped the kept ones may start inside a
         // character: they start at the next one, the rest counted dropped.
         let inside = if dropped == 0 {
@@ -66,13 +73,17 @@ impl StandardError {
                 .take_while(|byte| **byte & 0xC0 == 0x80)
                 .count()
         };
-        let said = String::from_utf8_lossy(&kept[inside..]);
+        let said = String::from_utf8_lossy(kept.get(inside..).unwrap_or_default());
         let said = said.trim();
         let dropped = dropped.saturating_add(inside as u64);
-        match (dropped, said.is_empty()) {
+        let words = match (dropped, said.is_empty()) {
             (0, true) => "it ended without a word".into(),
             (0, false) => said.to_string(),
             (dropped, _) => format!("({dropped} earlier bytes dropped) {said}"),
+        };
+        match stopped {
+            Ok(()) => words,
+            Err(panicked) => format!("{words}; {panicked}"),
         }
     }
 
@@ -83,23 +94,31 @@ impl StandardError {
         Arc::downgrade(&self.tail)
     }
 
-    fn join(&mut self) {
-        if let Some(drain) = self.drain.take() {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the last words are what the drain kept; a drain that panicked goes \
-                          untold, a defect the redo reported"
-            )]
-            let _ = drain.join();
-        }
+    /// The drain joined, once its pipe has ended; a drain joined already
+    /// is not joined again.
+    ///
+    /// # Errors
+    /// The drain panicked: what it kept until then stays to be read.
+    fn stop(&mut self) -> Result<(), TransformError> {
+        let Some(drain) = self.drain.take() else {
+            return Ok(());
+        };
+        drain.join().map_err(|payload| {
+            TransformError::new(format!(
+                "the drain of its standard error panicked: {}",
+                panic_words(&*payload)
+            ))
+        })
     }
 }
 
-impl Drop for StandardError {
-    /// The drain joined once its pipe has ended.
-    fn drop(&mut self) {
-        self.join();
-    }
+/// What a panic said, where it said it in words.
+fn panic_words(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("it said nothing in words")
 }
 
 /// The last [`KEPT`] bytes a runtime said, and how many came before them.
@@ -122,13 +141,18 @@ impl Tail {
     }
 }
 
-/// `said` read to its end, a piece at a time, into `tail`.
+/// `said` read to its end, a piece at a time, into `tail`. A read that
+/// fails, or says it read more than the piece holds, ends the drain as the
+/// pipe's end does.
 fn drain(mut said: impl Read, tail: &Mutex<Tail>) {
     let mut piece = [0u8; PIECE];
     loop {
         match said.read(&mut piece) {
             Ok(0) => return,
-            Ok(read) => tail.locked().keep(&piece[..read]),
+            Ok(read) => match piece.get(..read) {
+                Some(read) => tail.locked().keep(read),
+                None => return,
+            },
             Err(failed) if failed.kind() == ErrorKind::Interrupted => {}
             Err(_) => return,
         }
@@ -161,5 +185,30 @@ mod tests {
         let mut errors =
             StandardError::drained(std::io::empty()).expect("the drain's thread should start");
         assert_eq!(errors.last_words(), "it ended without a word");
+    }
+
+    /// A standard error whose read panics, as a drain that panicked would.
+    struct Panicking;
+
+    impl Read for Panicking {
+        #[expect(
+            clippy::panic_in_result_fn,
+            reason = "the read stands for a drain that panics, which the test tells"
+        )]
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            panic!("a read that should never be made")
+        }
+    }
+
+    #[test]
+    fn a_drain_that_panicked_is_told_in_the_last_words() {
+        let mut errors =
+            StandardError::drained(Panicking).expect("the drain's thread should start");
+        let words = errors.last_words();
+        assert_eq!(
+            words,
+            "it ended without a word; the drain of its standard error panicked: a read that \
+             should never be made"
+        );
     }
 }

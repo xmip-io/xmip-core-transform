@@ -15,16 +15,18 @@
 //! The XML is read by the estate's one XML reader streamed
 //! (`codec::xml::streamed`), which holds a piece at a time, checks that
 //! every end tag closes the element it ends and that one root stands alone,
-//! and never builds a document.
+//! and never builds a document. The names of the elements open, and of the
+//! children each has had, are kept in one buffer between elements.
 
 use std::borrow::Cow;
 use std::io::{BufRead, Write};
+use std::ops::Range;
 
 use codec::xml::streamed::{Streamed, Unread};
 use codec::xml::{Event, Tag};
 
 use crate::TransformError;
-use crate::convert::json_string;
+use crate::convert::{json_string, keep, kept};
 use crate::declaration::CONVERT as NAME;
 
 /// How far an element has said what it is.
@@ -40,34 +42,22 @@ enum Form {
 
 /// One element open on the way down.
 struct Open {
-    name: String,
+    /// Where its name lies in the writer's `names`.
+    name: Range<usize>,
     form: Form,
-    members: usize,
-    /// The children's names written, so a repeat is refused.
-    children: Vec<String>,
-    /// A child named in `arrays` whose array is open.
-    array: Option<String>,
+    /// A member is written to it, so the next one follows a comma.
+    membered: bool,
+    /// Where its children begin in the writer's `children`.
+    children_from: usize,
+    /// Where its children's names begin in the writer's `names`.
+    named_from: usize,
+    /// The child named in `arrays` whose array is open: where it is in the
+    /// writer's `children`.
+    array: Option<usize>,
     /// The `#text` member, or the element's own string, is open.
     in_text: bool,
     /// Text written to this element.
     texted: bool,
-    /// Blank text held until the element says whether it is text.
-    blank: String,
-}
-
-impl Open {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            form: Form::Undecided,
-            members: 0,
-            children: Vec::new(),
-            array: None,
-            in_text: false,
-            texted: false,
-            blank: String::new(),
-        }
-    }
 }
 
 fn refused(why: impl std::fmt::Display) -> TransformError {
@@ -102,11 +92,14 @@ pub(crate) fn convert(
         open: Vec::new(),
         rooted: false,
         quoted: Vec::new(),
+        names: String::new(),
+        children: Vec::new(),
+        blank: String::new(),
     };
     while let Some(piece) = reader.read().map_err(|failed| unread(&failed))? {
         match piece.event {
             Event::Start(tag) => {
-                writer.start(tag.name().to_string(), &attributes(&tag)?)?;
+                writer.start(tag.name(), &attributes(&tag)?)?;
                 if tag.empty() {
                     writer.end()?;
                 }
@@ -127,7 +120,7 @@ pub(crate) fn convert(
     if let Some(open) = writer.open.last() {
         return Err(refused(format!(
             "the element '{}' is never closed",
-            open.name
+            kept(&writer.names, &open.name)
         )));
     }
     writer
@@ -149,6 +142,26 @@ fn attributes<'a>(tag: &Tag<'a>) -> Result<Vec<(&'a str, Cow<'a, str>)>, Transfo
         .collect()
 }
 
+/// `text` written to `output` as a JSON string through `buffer`, its quotes
+/// written where `quotes` says so.
+fn write_string(
+    output: &mut dyn Write,
+    buffer: &mut Vec<u8>,
+    text: &str,
+    quotes: Quotes,
+) -> Result<(), TransformError> {
+    buffer.clear();
+    json_string(buffer, text)?;
+    let written = match quotes {
+        Quotes::Both => buffer.as_slice(),
+        // A JSON string is written between its two quotes, always.
+        Quotes::Neither => buffer.strip_circumfix(b"\"", b"\"").unwrap_or_default(),
+    };
+    output
+        .write_all(written)
+        .map_err(|failed| TransformError::of_io(NAME, &failed))
+}
+
 /// The JSON written so far, and the elements open.
 struct Writer<'a> {
     output: &'a mut dyn Write,
@@ -157,6 +170,14 @@ struct Writer<'a> {
     rooted: bool,
     /// A JSON string as it is written, kept between strings.
     quoted: Vec<u8>,
+    /// The names of the elements open and of each one's children so far,
+    /// an element's children's after its own, gone when it ends.
+    names: String,
+    /// Where each child's name lies in `names`: the children of each
+    /// element open, after the children of the element it is in.
+    children: Vec<Range<usize>>,
+    /// Blank text held until the element open last says whether it is text.
+    blank: String,
 }
 
 impl Writer<'_> {
@@ -168,24 +189,24 @@ impl Writer<'_> {
 
     /// `text` as a JSON string, its quotes written where `quotes` says so.
     fn put_string(&mut self, text: &str, quotes: Quotes) -> Result<(), TransformError> {
-        self.quoted.clear();
-        json_string(&mut self.quoted, text);
-        let written = match quotes {
-            Quotes::Both => &self.quoted[..],
-            Quotes::Neither => &self.quoted[1..self.quoted.len() - 1],
-        };
-        self.output
-            .write_all(written)
-            .map_err(|failed| TransformError::of_io(NAME, &failed))
+        write_string(self.output, &mut self.quoted, text, quotes)
+    }
+
+    /// The blank text held, as a JSON string, its quotes written where
+    /// `quotes` says so; none is held after it.
+    fn put_blank(&mut self, quotes: Quotes) -> Result<(), TransformError> {
+        let written = write_string(self.output, &mut self.quoted, &self.blank, quotes);
+        self.blank.clear();
+        written
     }
 
     /// A member's name, `mark` before it, after a comma where one went
     /// before.
     fn member(&mut self, mark: &str, name: &str) -> Result<(), TransformError> {
-        let comma = self.open.last().is_some_and(|open| open.members > 0);
-        if let Some(open) = self.open.last_mut() {
-            open.members += 1;
-        }
+        let comma = self
+            .open
+            .last_mut()
+            .is_some_and(|open| std::mem::replace(&mut open.membered, true));
         self.put(if comma { ",\"" } else { "\"" })?;
         self.put(mark)?;
         self.put_string(name, Quotes::Neither)?;
@@ -202,7 +223,7 @@ impl Writer<'_> {
             Form::Object => Ok(()),
             Form::Text => Err(refused(format!(
                 "the element '{}' holds text beside its children",
-                open.name
+                kept(&self.names, &open.name)
             ))),
             Form::Undecided => {
                 open.form = Form::Object;
@@ -213,21 +234,32 @@ impl Writer<'_> {
 
     fn start(
         &mut self,
-        name: String,
+        name: &str,
         attributes: &[(&str, Cow<'_, str>)],
     ) -> Result<(), TransformError> {
-        if self.open.is_empty() {
+        let named = if self.open.is_empty() {
             if self.rooted {
                 return Err(refused(format!("a second root element, '{name}'")));
             }
             self.rooted = true;
             self.put("{")?;
-            self.put_string(&name, Quotes::Both)?;
+            self.put_string(name, Quotes::Both)?;
             self.put(":")?;
+            keep(&mut self.names, name)
         } else {
-            self.child(&name)?;
-        }
-        self.open.push(Open::new(name));
+            self.child(name)?
+        };
+        self.blank.clear();
+        self.open.push(Open {
+            name: named,
+            form: Form::Undecided,
+            membered: false,
+            children_from: self.children.len(),
+            named_from: self.names.len(),
+            array: None,
+            in_text: false,
+            texted: false,
+        });
         if !attributes.is_empty() {
             self.as_object()?;
             for (key, value) in attributes {
@@ -238,35 +270,49 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// A child called `name` begins in the element open last.
-    fn child(&mut self, name: &str) -> Result<(), TransformError> {
+    /// A child called `name` begins in the element open last; where its
+    /// name is kept.
+    fn child(&mut self, name: &str) -> Result<Range<usize>, TransformError> {
         self.as_object()?;
         let repeated = self.arrays.iter().any(|array| array == name);
         let open = self
             .open
             .last_mut()
             .ok_or_else(|| refused("no element is open"))?;
-        if open.array.as_deref() == Some(name) {
-            return self.put(",");
+        if let Some(array) = open.array.and_then(|at| self.children.get(at))
+            && kept(&self.names, array) == name
+        {
+            let array = array.clone();
+            self.put(",")?;
+            return Ok(array);
         }
         let closing = open.array.take().is_some();
-        if open.children.iter().any(|child| child == name) {
-            let parent = &open.name;
+        let siblings = self.children.get(open.children_from..).unwrap_or_default();
+        if siblings
+            .iter()
+            .any(|child| kept(&self.names, child) == name)
+        {
+            let parent = kept(&self.names, &open.name);
             return Err(refused(if repeated {
                 format!("'{name}' repeats under '{parent}' after another element")
             } else {
                 format!("'{name}' repeats under '{parent}'; name it in `arrays`")
             }));
         }
-        open.children.push(name.to_string());
+        let at = self.children.len();
+        let named = keep(&mut self.names, name);
+        self.children.push(named.clone());
         if repeated {
-            open.array = Some(name.to_string());
+            open.array = Some(at);
         }
         if closing {
             self.put("]")?;
         }
         self.member("", name)?;
-        if repeated { self.put("[") } else { Ok(()) }
+        if repeated {
+            self.put("[")?;
+        }
+        Ok(named)
     }
 
     fn text(&mut self, text: &str) -> Result<(), TransformError> {
@@ -283,21 +329,20 @@ impl Writer<'_> {
         let blank = text.trim().is_empty();
         match open.form {
             Form::Undecided if blank => {
-                open.blank.push_str(text);
+                self.blank.push_str(text);
                 Ok(())
             }
             Form::Undecided => {
                 open.form = Form::Text;
                 open.in_text = true;
-                let held = std::mem::take(&mut open.blank);
                 self.put("\"")?;
-                self.put_string(&held, Quotes::Neither)?;
+                self.put_blank(Quotes::Neither)?;
                 self.put_string(text, Quotes::Neither)
             }
             Form::Object if blank => Ok(()),
             Form::Object if open.texted => Err(refused(format!(
                 "the element '{}' holds text beside its children",
-                open.name
+                kept(&self.names, &open.name)
             ))),
             Form::Object => {
                 open.texted = true;
@@ -329,11 +374,14 @@ impl Writer<'_> {
             .pop()
             .ok_or_else(|| refused("an end tag closes nothing"))?;
         match open.form {
-            Form::Undecided => self.put_string(&open.blank, Quotes::Both)?,
+            Form::Undecided => self.put_blank(Quotes::Both)?,
             Form::Object if open.array.is_some() => self.put("]}")?,
             Form::Object => self.put("}")?,
             Form::Text => {}
         }
+        // Its children's names go with it; its own stays its parent's.
+        self.children.truncate(open.children_from);
+        self.names.truncate(open.named_from);
         if self.open.is_empty() {
             self.put("}")
         } else {

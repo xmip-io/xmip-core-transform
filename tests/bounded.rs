@@ -5,6 +5,8 @@
 //! One test in a program of its own: the allocator's count is the whole
 //! process's, so nothing runs beside it.
 
+// Test code, so the allowances tests have reach the cases it builds.
+#[cfg(test)]
 #[path = "measured/content.rs"]
 mod content;
 
@@ -24,6 +26,7 @@ const BOUND: usize = 4 * 1024 * 1024;
 
 /// `made` converted there by `there` and back by `back`, the two joined by
 /// a pipe so neither's output is ever whole.
+#[cfg(test)]
 fn there_and_back(made: Made, there: &[(&str, &str)], back: &[(&str, &str)]) -> Sink {
     let outward = open("Convert", Stage::Receive, &given(there)).expect("Convert should open");
     let inward = open("Convert", Stage::Send, &given(back)).expect("Convert should open");

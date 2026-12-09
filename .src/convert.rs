@@ -5,6 +5,7 @@
 //! steps, because neither says how the other's shape maps onto it.
 
 use std::io::{Read, Write};
+use std::ops::Range;
 
 use xcore::kept::{Kept, Reading, Writing};
 
@@ -117,10 +118,26 @@ impl Transform for Convert {
 
 /// `text` as a JSON string, quoted and escaped, written at the end of
 /// `out`: the one way the conversions write one, into a buffer they keep.
-pub(crate) fn json_string(out: &mut Vec<u8>, text: &str) {
-    // serde_json refuses only a map's key that is not a string, and a
-    // `Vec` takes every byte: a string written into one always is.
-    serde_json::to_writer(out, text).expect("a string should be written as JSON into memory");
+///
+/// # Errors
+/// What `serde_json` refused; it refuses only a map's key that is not a
+/// string, and a `Vec` takes every byte, so a string is always written.
+pub(crate) fn json_string(out: &mut Vec<u8>, text: &str) -> Result<(), TransformError> {
+    serde_json::to_writer(out, text)
+        .map_err(|failed| TransformError::new(format!("{NAME}: {failed}")))
+}
+
+/// `text` written at the end of `texts`, a buffer a conversion keeps
+/// between pieces, and where it lies there.
+pub(crate) fn keep(texts: &mut String, text: &str) -> Range<usize> {
+    let start = texts.len();
+    texts.push_str(text);
+    start..texts.len()
+}
+
+/// The text [`keep`] wrote at `at` in `texts`.
+pub(crate) fn kept<'t>(texts: &'t str, at: &Range<usize>) -> &'t str {
+    texts.get(at.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]
