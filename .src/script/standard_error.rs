@@ -85,6 +85,11 @@ impl StandardError {
 
     fn join(&mut self) {
         if let Some(drain) = self.drain.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the last words are what the drain kept; a drain that panicked goes \
+                          untold, a defect the redo reported"
+            )]
             let _ = drain.join();
         }
     }
@@ -119,7 +124,7 @@ impl Tail {
 
 /// `said` read to its end, a piece at a time, into `tail`.
 fn drain(mut said: impl Read, tail: &Mutex<Tail>) {
-    let mut piece = vec![0u8; PIECE];
+    let mut piece = [0u8; PIECE];
     loop {
         match said.read(&mut piece) {
             Ok(0) => return,
@@ -141,7 +146,8 @@ mod tests {
         let mut said = vec![b'x'; 1024 * 1024];
         said.extend("é".as_bytes());
         said.extend(vec![b'y'; KEPT - 1]);
-        let mut errors = StandardError::drained(std::io::Cursor::new(said)).expect("drained");
+        let mut errors = StandardError::drained(std::io::Cursor::new(said))
+            .expect("the drain's thread should start");
         let words = errors.last_words();
         let dropped = 1024 * 1024 + 2;
         assert_eq!(
@@ -152,7 +158,8 @@ mod tests {
 
     #[test]
     fn a_runtime_that_said_nothing_ended_without_a_word() {
-        let mut errors = StandardError::drained(std::io::empty()).expect("drained");
+        let mut errors =
+            StandardError::drained(std::io::empty()).expect("the drain's thread should start");
         assert_eq!(errors.last_words(), "it ended without a word");
     }
 }

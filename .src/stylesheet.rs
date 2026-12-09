@@ -40,7 +40,7 @@ pub trait StylesheetEngine: Send + Sync {
         &self,
         stylesheet: &str,
         place: &std::path::Path,
-    ) -> Result<Box<dyn CompiledStylesheet>, String>;
+    ) -> Result<Box<dyn CompiledStylesheet>, TransformError>;
 }
 
 /// A stylesheet compiled by its engine.
@@ -49,11 +49,13 @@ pub trait CompiledStylesheet: Send + Sync {
     ///
     /// # Errors
     /// The document is not XML, or the stylesheet fails on it, in words.
-    fn apply(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), String>;
+    fn apply(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), TransformError>;
 }
 
 /// Open the unit for a step at `stage` with `values`, through one of
-/// `engines`.
+/// `engines`. Its refusal is text because a unit's opening is
+/// (`node::unit::Open`), which the module linking the engines answers
+/// with this.
 ///
 /// # Errors
 /// No engine is called as the step names, it does not implement the
@@ -83,12 +85,12 @@ pub fn open(
     let stylesheet = std::fs::read_to_string(place)
         .map_err(|failed| format!("{NAME}: the stylesheet '{place}' cannot be read: {failed}"))?;
     let version = match values.optional_text("version") {
-        Some(version) => version.to_string(),
+        Some(version) => version,
         None => declared_version(&stylesheet).ok_or_else(|| {
             format!("{NAME}: the stylesheet '{place}' declares no version, and the step names none")
         })?,
     };
-    if !engine.versions().contains(&version.as_str()) {
+    if !engine.versions().contains(&version) {
         return Err(format!(
             "{NAME}: the engine '{named}' implements XSLT {}, and '{place}' needs {version}",
             engine.versions().join(" and ")
@@ -102,7 +104,7 @@ pub fn open(
 
 /// The `version` the stylesheet's root element declares, as written,
 /// read by the estate's one XML reader.
-fn declared_version(stylesheet: &str) -> Option<String> {
+fn declared_version(stylesheet: &str) -> Option<&str> {
     let mut reader = codec::xml::Reader::document(stylesheet);
     loop {
         if let codec::xml::Event::Start(root) = reader.read().ok()??.event {
@@ -110,7 +112,7 @@ fn declared_version(stylesheet: &str) -> Option<String> {
                 .attributes()
                 .map_while(Result::ok)
                 .find(|written| written.name == "version")?;
-            return Some(version.value.trim().to_string());
+            return Some(version.value.trim());
         }
     }
 }

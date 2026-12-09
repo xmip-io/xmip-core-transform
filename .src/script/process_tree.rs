@@ -20,7 +20,11 @@
 //! process group's signal are a C interface, reached no other way. Every
 //! block says where its pointers come from, how long they live and who
 //! frees what they hand back.
-#![allow(unsafe_code)]
+#![expect(
+    unsafe_code,
+    reason = "a job object, a suspended thread resumed and a process group's signal are a C \
+              interface, reached no other way"
+)]
 
 use std::io;
 use std::process::{Child, Command};
@@ -74,8 +78,17 @@ impl ProcessTree {
         #[cfg(unix)]
         let killed = unix::killed(&self.root);
         if !killed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the tree's own end was refused; a root that cannot be killed either \
+                          has ended already, and the wait below reaps it"
+            )]
             let _ = self.root.kill();
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "an end has no one to tell: a root that cannot be waited for was reaped"
+        )]
         let _ = self.root.wait();
     }
 }
@@ -128,7 +141,16 @@ mod windows {
         match placed(&job, &root).and_then(|()| resumed(&root)) {
             Ok(()) => Ok((root, job)),
             Err(failed) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the failure to place or resume it is what is told; this only \
+                              ends what was started"
+                )]
                 let _ = root.kill();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the failure to place or resume it is what is told"
+                )]
                 let _ = root.wait();
                 Err(failed)
             }

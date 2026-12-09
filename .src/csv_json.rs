@@ -31,8 +31,8 @@ pub(crate) fn convert(
 ) -> Result<(), TransformError> {
     let mut names: Option<Vec<String>> = None;
     let mut written = 0usize;
-    let mut line = String::new();
-    put(output, "[")?;
+    let mut line = Vec::new();
+    put(output, b"[")?;
     let walked = delimited.read_records(input, CHUNK, |bytes, record| {
         if record.range.is_empty() {
             return Ok(());
@@ -44,7 +44,7 @@ pub(crate) fn convert(
         }
         line.clear();
         if written > 0 {
-            line.push(',');
+            line.push(b',');
         }
         match &names {
             Some(names) => named(&mut line, names, &fields, record.number)?,
@@ -63,15 +63,15 @@ pub(crate) fn convert(
             )));
         }
     }
-    put(output, "]")?;
+    put(output, b"]")?;
     output
         .flush()
         .map_err(|failed| TransformError::of_io(NAME, &failed))
 }
 
-fn put(output: &mut dyn Write, text: &str) -> Result<(), TransformError> {
+fn put(output: &mut dyn Write, bytes: &[u8]) -> Result<(), TransformError> {
     output
-        .write_all(text.as_bytes())
+        .write_all(bytes)
         .map_err(|failed| TransformError::of_io(NAME, &failed))
 }
 
@@ -96,7 +96,7 @@ fn fields(
 }
 
 fn named(
-    line: &mut String,
+    line: &mut Vec<u8>,
     names: &[String],
     fields: &[String],
     number: usize,
@@ -108,26 +108,26 @@ fn named(
             names.len()
         )));
     }
-    line.push('{');
+    line.push(b'{');
     for (index, (name, field)) in names.iter().zip(fields).enumerate() {
         if index > 0 {
-            line.push(',');
+            line.push(b',');
         }
-        line.push_str(&json_string(name));
-        line.push(':');
-        line.push_str(&json_string(field));
+        json_string(line, name);
+        line.push(b':');
+        json_string(line, field);
     }
-    line.push('}');
+    line.push(b'}');
     Ok(())
 }
 
-fn listed(line: &mut String, fields: &[String]) {
-    line.push('[');
+fn listed(line: &mut Vec<u8>, fields: &[String]) {
+    line.push(b'[');
     for (index, field) in fields.iter().enumerate() {
         if index > 0 {
-            line.push(',');
+            line.push(b',');
         }
-        line.push_str(&json_string(field));
+        json_string(line, field);
     }
-    line.push(']');
+    line.push(b']');
 }

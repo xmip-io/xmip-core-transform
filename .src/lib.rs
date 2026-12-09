@@ -155,11 +155,14 @@ mod units {
             for unit in UNITS {
                 assert!(crate::DECLARATIONS.contains(&unit.declaration));
                 assert!(std::ptr::eq(
-                    super::unit(unit.declaration.name).expect("found"),
+                    super::unit(unit.declaration.name)
+                        .expect("every unit should be found by its name"),
                     unit
                 ));
             }
-            let refused = open("Nothing", Stage::Send, &[]).err().expect("refused");
+            let refused = open("Nothing", Stage::Send, &[])
+                .err()
+                .expect("a unit no crate declares should be refused");
             assert!(refused.to_string().contains("'Nothing'"), "{refused}");
         }
     }

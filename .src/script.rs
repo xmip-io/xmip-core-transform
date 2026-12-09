@@ -77,7 +77,7 @@ fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
     if !std::path::Path::new(&script).is_file() {
         return Err(format!("{NAME}: the script '{script}' is no file"));
     }
-    let host = Host::start(&script)?;
+    let host = Host::start(&script).map_err(|refused| refused.message)?;
     Ok(Box::new(Scripted {
         script,
         host: Mutex::new(Some(host)),
@@ -97,7 +97,7 @@ struct Host {
 impl Host {
     /// The runtime started on `script`, once it said the script loaded. A
     /// runtime that does not become a host is ended as it drops.
-    fn start(script: &str) -> Result<Self, String> {
+    fn start(script: &str) -> Result<Self, TransformError> {
         let utf16: Vec<u8> = HOST.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut runtime = ProcessTree::started(
             Command::new(POWERSHELL)
@@ -115,16 +115,22 @@ impl Host {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|failed| format!("{NAME}: PowerShell (pwsh) cannot be started: {failed}"))?;
+        .map_err(|failed| {
+            TransformError::new(format!(
+                "{NAME}: PowerShell (pwsh) cannot be started: {failed}"
+            ))
+        })?;
         let root = runtime.root();
         let handed = (root.stdin.take(), root.stdout.take(), root.stderr.take());
         let (Some(input), Some(output), Some(errors)) = handed else {
-            return Err(format!(
+            return Err(TransformError::new(format!(
                 "{NAME}: PowerShell's standard streams were not handed over"
-            ));
+            )));
         };
         let errors = StandardError::drained(errors).map_err(|failed| {
-            format!("{NAME}: PowerShell's standard error cannot be drained: {failed}")
+            TransformError::new(format!(
+                "{NAME}: PowerShell's standard error cannot be drained: {failed}"
+            ))
         })?;
         let mut host = Self {
             runtime,
@@ -134,7 +140,9 @@ impl Host {
         };
         if host.number().ok() != Some(0) {
             let why = host.failure();
-            return Err(format!("{NAME}: the script '{script}' did not load: {why}"));
+            return Err(TransformError::new(format!(
+                "{NAME}: the script '{script}' did not load: {why}"
+            )));
         }
         Ok(host)
     }
@@ -154,20 +162,20 @@ impl Host {
 
     /// One content handed over and its answer: the new content, or the
     /// script's failure in words.
-    fn call(&mut self, content: &[u8]) -> std::io::Result<Result<Vec<u8>, String>> {
+    fn call(&mut self, content: &[u8]) -> std::io::Result<Result<Vec<u8>, TransformError>> {
         let length = u32::try_from(content.len())
             .map_err(|_| std::io::Error::other("a script takes content of at most 2 GiB"))?;
         self.input.write_all(&length.to_le_bytes())?;
         self.input.write_all(content)?;
         self.input.flush()?;
         let outcome = self.number()?;
-        let length = self.number()?;
-        let mut answer = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        let length = usize::try_from(self.number()?).map_err(std::io::Error::other)?;
+        let mut answer = vec![0u8; length];
         self.output.read_exact(&mut answer)?;
         Ok(if outcome == 0 {
             Ok(answer)
         } else {
-            Err(String::from_utf8_lossy_owned(answer))
+            Err(TransformError::new(String::from_utf8_lossy_owned(answer)))
         })
     }
 }
@@ -199,15 +207,13 @@ impl Transform for Scripted {
             .map_err(|failed| TransformError::of_io(NAME, &failed))?;
         let mut host = self.host.locked();
         if host.is_none() {
-            *host = Some(Host::start(&self.script).map_err(TransformError::new)?);
+            *host = Some(Host::start(&self.script)?);
         }
         let answered = host.as_mut().map(|running| running.call(&content));
         let answer = match answered {
             Some(Ok(answer)) => answer,
             Some(Err(failed)) => {
-                let why = host
-                    .take()
-                    .map_or_else(String::new, |mut ended| ended.failure());
+                let why = host.take().map_or_default(|mut ended| ended.failure());
                 return Err(TransformError::new(format!(
                     "{NAME}: the runtime of '{}' ended: {failed}; {why}",
                     self.script
@@ -267,7 +273,7 @@ mod tests {
     fn script(name: &str, body: &str) -> Written {
         let folder = file::temporary::Folder::new(&format!("script-{name}"));
         let place = folder.join("transform.ps1");
-        std::fs::write(&place, body).expect("written");
+        std::fs::write(&place, body).expect("the script should be written into its folder");
         Written {
             path: place.to_string_lossy().into_owned(),
             _folder: folder,
@@ -284,6 +290,10 @@ mod tests {
     fn within<T: Send + 'static>(test: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
         let (told, answer) = std::sync::mpsc::channel();
         let working = std::thread::spawn(move || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a test past HUNG has failed already and no longer listens"
+            )]
             let _ = told.send(work());
         });
         match answer.recv_timeout(HUNG) {
@@ -291,9 +301,11 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 panic!("{test}: hung past {HUNG:?}")
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::panic::resume_unwind(working.join().expect_err("the work panicked"))
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(
+                working
+                    .join()
+                    .expect_err("the work should have panicked, since it never answered"),
+            ),
         }
     }
 
@@ -314,9 +326,9 @@ mod tests {
         );
         let path = script.path.clone();
         let said = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             host.failure()
         });
         assert!(said.len() <= SAID, "{} bytes said", said.len());
@@ -342,9 +354,9 @@ mod tests {
         );
         let path = script.path.clone();
         let said = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             host.failure()
         });
         assert!(said.len() <= SAID, "{} bytes said", said.len());
@@ -371,7 +383,12 @@ mod tests {
         }
         let script = script("unloaded", &body);
         let path = script.path.clone();
-        let refused = within(TEST, move || Host::start(&path).err().expect("refused"));
+        let refused = within(TEST, move || {
+            Host::start(&path)
+                .err()
+                .expect("a script that does not parse should be refused")
+                .message
+        });
         assert!(
             refused.len() <= SAID + script.path.len() + 64,
             "{} bytes",
@@ -407,9 +424,9 @@ mod tests {
         );
         let path = script.path.clone();
         let watched = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             let watched = host.errors.watched();
             drop(host);
             watched
@@ -443,12 +460,15 @@ mod tests {
         );
         let path = script.path.clone();
         let (child, dropped, watched) = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"start").expect("answered").expect("started");
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host
+                .call(b"start")
+                .expect("the runtime should answer")
+                .expect("the script should start its child");
             let child: u32 = String::from_utf8_lossy(&answer)
                 .trim()
                 .parse()
-                .expect("an id");
+                .expect("the script should answer its child's process id");
             assert!(process_tree::running(child), "the child {child} runs");
             let watched = host.errors.watched();
             let dropping = Instant::now();
@@ -469,7 +489,7 @@ mod tests {
     fn javascript_is_refused_by_name_when_the_step_opens() {
         let place = script("javascript", "param($text) $text");
         let given = [("runtime", "javascript"), ("script", place.path.as_str())];
-        let refused = transformed(NAME, &given, b"").expect_err("refused");
+        let refused = transformed(NAME, &given, b"").expect_err("JavaScript should be refused");
         assert!(
             refused.to_string().contains("JavaScript is not a runtime"),
             "{refused}"
@@ -495,7 +515,7 @@ mod tests {
         let started = Instant::now();
         let opened = UNIT
             .open(Stage::Process, &given)
-            .expect("PowerShell starts");
+            .expect("PowerShell should start");
         let start = started.elapsed();
         let mut rounds = Vec::new();
         for _ in 0..20 {
@@ -503,7 +523,7 @@ mod tests {
             let started = Instant::now();
             opened
                 .transform(&nothing(), &mut &b"order a-1"[..], &mut written)
-                .expect("transformed");
+                .expect("the script should transform");
             rounds.push(started.elapsed());
             assert_eq!(written, b"ORDER A-1");
         }
@@ -537,15 +557,17 @@ mod tests {
                 xcore::settings::Given::Text(place.path.clone()),
             ),
         ];
-        let opened = UNIT.open(Stage::Receive, &given).expect("opens");
+        let opened = UNIT
+            .open(Stage::Receive, &given)
+            .expect("the step should open");
         let refused = opened
             .transform(&nothing(), &mut &b"bad"[..], &mut Vec::new())
-            .expect_err("refused");
+            .expect_err("a bad order should be refused");
         assert!(refused.to_string().contains("no bad orders"), "{refused}");
         let mut written = Vec::new();
         opened
             .transform(&nothing(), &mut &b"good"[..], &mut written)
-            .expect("still warm");
+            .expect("the runtime should stay warm");
         assert_eq!(written, b"good");
     }
 }

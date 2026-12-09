@@ -101,6 +101,7 @@ pub(crate) fn convert(
         arrays,
         open: Vec::new(),
         rooted: false,
+        quoted: Vec::new(),
     };
     while let Some(piece) = reader.read().map_err(|failed| unread(&failed))? {
         match piece.event {
@@ -135,23 +136,27 @@ pub(crate) fn convert(
         .map_err(|failed| TransformError::of_io(NAME, &failed))
 }
 
-/// A start tag's attributes, each value read as XML reads it.
-fn attributes(tag: &Tag<'_>) -> Result<Vec<(String, String)>, TransformError> {
+/// A start tag's attributes, each name as written and each value read as
+/// XML reads it, borrowed from the tag where it needed no reading.
+fn attributes<'a>(tag: &Tag<'a>) -> Result<Vec<(&'a str, Cow<'a, str>)>, TransformError> {
     tag.attributes()
         .map(|written| {
             let written = written.map_err(|failed| refused(format!("an attribute: {failed}")))?;
             let value = codec::xml::attribute_value(written.value)
                 .map_err(|failed| refused(format!("an attribute's value: {failed}")))?;
-            Ok((written.name.to_string(), value.into_owned()))
+            Ok((written.name, value))
         })
         .collect()
 }
+
 /// The JSON written so far, and the elements open.
 struct Writer<'a> {
     output: &'a mut dyn Write,
     arrays: &'a [String],
     open: Vec<Open>,
     rooted: bool,
+    /// A JSON string as it is written, kept between strings.
+    quoted: Vec<u8>,
 }
 
 impl Writer<'_> {
@@ -161,14 +166,30 @@ impl Writer<'_> {
             .map_err(|failed| TransformError::of_io(NAME, &failed))
     }
 
-    /// A member's name, after a comma where one went before.
-    fn member(&mut self, name: &str) -> Result<(), TransformError> {
+    /// `text` as a JSON string, its quotes written where `quotes` says so.
+    fn put_string(&mut self, text: &str, quotes: Quotes) -> Result<(), TransformError> {
+        self.quoted.clear();
+        json_string(&mut self.quoted, text);
+        let written = match quotes {
+            Quotes::Both => &self.quoted[..],
+            Quotes::Neither => &self.quoted[1..self.quoted.len() - 1],
+        };
+        self.output
+            .write_all(written)
+            .map_err(|failed| TransformError::of_io(NAME, &failed))
+    }
+
+    /// A member's name, `mark` before it, after a comma where one went
+    /// before.
+    fn member(&mut self, mark: &str, name: &str) -> Result<(), TransformError> {
         let comma = self.open.last().is_some_and(|open| open.members > 0);
         if let Some(open) = self.open.last_mut() {
             open.members += 1;
         }
-        let written = format!("{}{}:", if comma { "," } else { "" }, json_string(name));
-        self.put(&written)
+        self.put(if comma { ",\"" } else { "\"" })?;
+        self.put(mark)?;
+        self.put_string(name, Quotes::Neither)?;
+        self.put("\":")
     }
 
     /// The parent made an object, ready for a child or an attribute.
@@ -193,15 +214,16 @@ impl Writer<'_> {
     fn start(
         &mut self,
         name: String,
-        attributes: &[(String, String)],
+        attributes: &[(&str, Cow<'_, str>)],
     ) -> Result<(), TransformError> {
         if self.open.is_empty() {
             if self.rooted {
                 return Err(refused(format!("a second root element, '{name}'")));
             }
             self.rooted = true;
-            let written = format!("{{{}:", json_string(&name));
-            self.put(&written)?;
+            self.put("{")?;
+            self.put_string(&name, Quotes::Both)?;
+            self.put(":")?;
         } else {
             self.child(&name)?;
         }
@@ -209,8 +231,8 @@ impl Writer<'_> {
         if !attributes.is_empty() {
             self.as_object()?;
             for (key, value) in attributes {
-                self.member(&format!("@{key}"))?;
-                self.put(&json_string(value))?;
+                self.member("@", key)?;
+                self.put_string(value, Quotes::Both)?;
             }
         }
         Ok(())
@@ -229,7 +251,7 @@ impl Writer<'_> {
         }
         let closing = open.array.take().is_some();
         if open.children.iter().any(|child| child == name) {
-            let parent = open.name.clone();
+            let parent = &open.name;
             return Err(refused(if repeated {
                 format!("'{name}' repeats under '{parent}' after another element")
             } else {
@@ -243,7 +265,7 @@ impl Writer<'_> {
         if closing {
             self.put("]")?;
         }
-        self.member(name)?;
+        self.member("", name)?;
         if repeated { self.put("[") } else { Ok(()) }
     }
 
@@ -256,7 +278,7 @@ impl Writer<'_> {
             };
         };
         if open.in_text {
-            return self.put(&escaped(text));
+            return self.put_string(text, Quotes::Neither);
         }
         let blank = text.trim().is_empty();
         match open.form {
@@ -268,7 +290,9 @@ impl Writer<'_> {
                 open.form = Form::Text;
                 open.in_text = true;
                 let held = std::mem::take(&mut open.blank);
-                self.put(&format!("\"{}{}", escaped(&held), escaped(text)))
+                self.put("\"")?;
+                self.put_string(&held, Quotes::Neither)?;
+                self.put_string(text, Quotes::Neither)
             }
             Form::Object if blank => Ok(()),
             Form::Object if open.texted => Err(refused(format!(
@@ -277,13 +301,14 @@ impl Writer<'_> {
             ))),
             Form::Object => {
                 open.texted = true;
-                self.member("#text")?;
+                self.member("", "#text")?;
                 if let Some(open) = self.open.last_mut() {
                     open.in_text = true;
                 }
-                self.put(&format!("\"{}", escaped(text)))
+                self.put("\"")?;
+                self.put_string(text, Quotes::Neither)
             }
-            Form::Text => self.put(&escaped(text)),
+            Form::Text => self.put_string(text, Quotes::Neither),
         }
     }
 
@@ -304,7 +329,7 @@ impl Writer<'_> {
             .pop()
             .ok_or_else(|| refused("an end tag closes nothing"))?;
         match open.form {
-            Form::Undecided => self.put(&json_string(&open.blank))?,
+            Form::Undecided => self.put_string(&open.blank, Quotes::Both)?,
             Form::Object if open.array.is_some() => self.put("]}")?,
             Form::Object => self.put("}")?,
             Form::Text => {}
@@ -317,8 +342,10 @@ impl Writer<'_> {
     }
 }
 
-/// `text` as it is written inside a JSON string, its quotes not included.
-fn escaped(text: &str) -> Cow<'_, str> {
-    let quoted = json_string(text);
-    Cow::Owned(quoted[1..quoted.len() - 1].to_string())
+/// Whether a JSON string is written with its quotes, or inside a string
+/// already open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Quotes {
+    Both,
+    Neither,
 }

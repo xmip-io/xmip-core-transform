@@ -8,6 +8,7 @@
 //! The JSON is read through `serde_json`'s reader one item at a time: what
 //! is held is one record.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{BufRead, Write};
 
@@ -37,8 +38,9 @@ pub(crate) fn convert(
 ) -> Result<(), TransformError> {
     let mut reading = serde_json::Deserializer::from_reader(input);
     let mut records = Records {
-        columns,
-        named: columns.named.map(<[String]>::to_vec),
+        delimited: columns.delimited,
+        header: columns.header,
+        named: columns.named.map(Cow::Borrowed),
         output,
         line: Vec::new(),
         number: 0,
@@ -54,39 +56,53 @@ pub(crate) fn convert(
 }
 
 struct Records<'a, 'c> {
-    columns: &'a Columns<'c>,
-    named: Option<Vec<String>>,
+    delimited: Delimited,
+    header: bool,
+    /// The columns the step names, or the first object's members once it
+    /// is read.
+    named: Option<Cow<'c, [String]>>,
     output: &'a mut dyn Write,
+    /// The record written, kept between records.
     line: Vec<u8>,
     number: usize,
 }
 
-impl Records<'_, '_> {
-    fn write<E: de::Error>(&mut self, fields: &[&str]) -> Result<(), E> {
-        self.line.clear();
-        self.columns
-            .delimited
-            .write_record(fields.iter().map(|field| field.as_bytes()), &mut self.line);
-        self.output
-            .write_all(&self.line)
-            .map_err(|failed| E::custom(format!("the CSV could not be written: {failed}")))
-    }
+/// One record of `fields` written as `delimited` cuts it, through `line`.
+fn write<'f, E: de::Error>(
+    delimited: Delimited,
+    line: &mut Vec<u8>,
+    output: &mut dyn Write,
+    fields: impl IntoIterator<Item = &'f str>,
+) -> Result<(), E> {
+    line.clear();
+    delimited.write_record(fields.into_iter().map(str::as_bytes), line);
+    output
+        .write_all(line)
+        .map_err(|failed| E::custom(format!("the CSV could not be written: {failed}")))
+}
 
+impl Records<'_, '_> {
     fn row<E: de::Error>(&mut self, row: Row) -> Result<(), E> {
         self.number += 1;
+        let Self {
+            delimited,
+            header,
+            named,
+            output,
+            line,
+            number,
+        } = self;
+        let output: &mut dyn Write = &mut **output;
         match row {
             Row::Listed(fields) => {
-                let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-                self.write(&fields)
+                write(*delimited, line, output, fields.iter().map(String::as_str))
             }
             Row::Named(members) => {
-                if self.named.is_none() {
-                    self.named = Some(members.iter().map(|(name, _)| name.clone()).collect());
-                }
-                let names = self.named.clone().unwrap_or_default();
-                if self.number == 1 && self.columns.header {
-                    let header: Vec<&str> = names.iter().map(String::as_str).collect();
-                    self.write(&header)?;
+                let names = named.get_or_insert_with(|| {
+                    Cow::Owned(members.iter().map(|(name, _)| name.clone()).collect())
+                });
+                if *number == 1 && *header {
+                    write(*delimited, line, output, names.iter().map(String::as_str))?;
                 }
                 let mut fields = vec![""; names.len()];
                 for (name, value) in &members {
@@ -95,13 +111,12 @@ impl Records<'_, '_> {
                         .position(|column| column == name)
                         .ok_or_else(|| {
                             E::custom(format!(
-                                "item {} holds '{name}', which no column names",
-                                self.number
+                                "item {number} holds '{name}', which no column names"
                             ))
                         })?;
                     fields[at] = value;
                 }
-                self.write(&fields)
+                write(*delimited, line, output, fields)
             }
         }
     }

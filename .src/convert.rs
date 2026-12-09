@@ -43,14 +43,12 @@ struct Convert {
 }
 
 /// A list a setting gives, its names separated by commas.
-fn listed(text: Option<&str>) -> Vec<String> {
-    text.map_or_default(|text| {
-        text.split(',')
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-            .collect()
-    })
+fn listed(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
@@ -72,16 +70,13 @@ fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
         "tab" => b'\t',
         other => other.as_bytes().first().copied().unwrap_or(b','),
     };
-    let columns = values
-        .optional_text("columns")
-        .map(|text| listed(Some(text)));
     Ok(Box::new(Convert {
         pair,
-        arrays: listed(values.optional_text("arrays")),
+        arrays: values.optional_text("arrays").map_or_default(listed),
         root: values.optional_text("root").map(str::to_string),
         delimited: Delimited::separated_by(separator),
         header: values.boolean("header"),
-        columns,
+        columns: values.optional_text("columns").map(listed),
         kept: Kept::new(|| (vec![0u8; CHUNK], Vec::with_capacity(CHUNK))),
     }))
 }
@@ -120,10 +115,12 @@ impl Transform for Convert {
     }
 }
 
-/// `text` as a JSON string, quoted and escaped: the one way the
-/// conversions write one.
-pub(crate) fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| String::from("\"\""))
+/// `text` as a JSON string, quoted and escaped, written at the end of
+/// `out`: the one way the conversions write one, into a buffer they keep.
+pub(crate) fn json_string(out: &mut Vec<u8>, text: &str) {
+    // serde_json refuses only a map's key that is not a string, and a
+    // `Vec` takes every byte: a string written into one always is.
+    serde_json::to_writer(out, text).expect("a string should be written as JSON into memory");
 }
 
 #[cfg(test)]
@@ -137,18 +134,22 @@ mod tests {
     fn convert(from: &str, to: &str, more: &[(&str, &str)], input: &str) -> String {
         let mut given = vec![("from", from), ("to", to)];
         given.extend_from_slice(more);
-        text(&transformed(super::NAME, &given, input.as_bytes()).expect("converted"))
+        text(
+            &transformed(super::NAME, &given, input.as_bytes())
+                .expect("the content should convert"),
+        )
     }
 
     fn refused(from: &str, to: &str, more: &[(&str, &str)], input: &str) -> String {
         let mut given = vec![("from", from), ("to", to)];
         given.extend_from_slice(more);
         transformed(super::NAME, &given, input.as_bytes())
-            .expect_err("refused")
+            .expect_err("the conversion should be refused")
             .to_string()
     }
 
-    const ORDER: &str = "<?xml version=\"1.0\"?>\n<Order id=\"A-1\">\n  <Customer>Jane &amp; Co</Customer>\n  \
+    const ORDER: &str = "<?xml version=\"1.0\"?>\n<Order id=\"A-1\">\
+        \n  <Customer>Jane &amp; Co</Customer>\n  \
         <Lines>\n    <Line>one</Line>\n    <Line>two</Line>\n  </Lines>\n  <Note/>\n  \
         <Total currency=\"EUR\">12.50</Total>\n</Order>";
 
@@ -156,8 +157,9 @@ mod tests {
     fn xml_is_read_as_json_with_its_arrays_named() {
         assert_eq!(
             convert("xml", "json", &[("arrays", "Line")], ORDER),
-            "{\"Order\":{\"@id\":\"A-1\",\"Customer\":\"Jane & Co\",\"Lines\":{\"Line\":[\"one\",\"two\"]},\
-             \"Note\":\"\",\"Total\":{\"@currency\":\"EUR\",\"#text\":\"12.50\"}}}"
+            "{\"Order\":{\"@id\":\"A-1\",\"Customer\":\"Jane & Co\",\
+             \"Lines\":{\"Line\":[\"one\",\"two\"]},\"Note\":\"\",\
+             \"Total\":{\"@currency\":\"EUR\",\"#text\":\"12.50\"}}}"
         );
     }
 

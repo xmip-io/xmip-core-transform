@@ -25,20 +25,20 @@ const BOUND: usize = 4 * 1024 * 1024;
 /// `made` converted there by `there` and back by `back`, the two joined by
 /// a pipe so neither's output is ever whole.
 fn there_and_back(made: Made, there: &[(&str, &str)], back: &[(&str, &str)]) -> Sink {
-    let outward = open("Convert", Stage::Receive, &given(there)).expect("opens");
-    let inward = open("Convert", Stage::Send, &given(back)).expect("opens");
-    let (mut reading, mut writing) = io::pipe().expect("a pipe");
+    let outward = open("Convert", Stage::Receive, &given(there)).expect("Convert should open");
+    let inward = open("Convert", Stage::Send, &given(back)).expect("Convert should open");
+    let (mut reading, mut writing) = io::pipe().expect("a pipe should be made");
     let going = thread::spawn(move || {
         let mut made = made;
         outward
             .transform(&nothing(), &mut made, &mut writing)
-            .expect("there");
+            .expect("the content should convert there");
     });
     let mut sink = Sink::default();
     inward
         .transform(&nothing(), &mut reading, &mut sink)
-        .expect("back");
-    going.join().expect("the far end");
+        .expect("the content should convert back");
+    going.join().expect("the far end should not panic");
     sink
 }
 
@@ -48,7 +48,7 @@ fn convert_carries_large_content_in_bounded_memory() {
         // About 64 MiB of content.
         let count = 800_000;
         let mut expected = Sink::default();
-        io::copy(&mut (case.made)(count), &mut expected).expect("made");
+        io::copy(&mut (case.made)(count), &mut expected).expect("the content should be made");
         let started = Instant::now();
         let (held, sink) =
             xcore::held::above(|| there_and_back((case.made)(count), case.there, case.back));
