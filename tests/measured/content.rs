@@ -70,7 +70,7 @@ impl Write for Sink {
 pub fn given(settings: &[(&str, &str)]) -> Vec<(String, Given)> {
     settings
         .iter()
-        .map(|(name, value)| ((*name).to_string(), Given::Text((*value).to_string())))
+        .map(|(name, value)| xcore::settings::given(*name, *value))
         .collect()
 }
 

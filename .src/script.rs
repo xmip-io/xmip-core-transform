@@ -234,6 +234,7 @@ mod tests {
     use super::*;
     use crate::{nothing, transformed};
     use std::time::{Duration, Instant};
+    use xcore::settings::given;
 
     /// Whether PowerShell is there to start. It is an optional tool: where
     /// it is absent, the test that needs it says SKIPPED and fails nothing
@@ -483,14 +484,8 @@ mod tests {
         }
         let place = script("upper", "param($text) $text.ToUpperInvariant()");
         let given = [
-            (
-                "runtime".to_string(),
-                xcore::settings::Given::Text("powershell".into()),
-            ),
-            (
-                "script".to_string(),
-                xcore::settings::Given::Text(place.path.clone()),
-            ),
+            given("runtime", "powershell"),
+            given("script", place.path.clone()),
         ];
         let started = Instant::now();
         let opened = UNIT
@@ -528,14 +523,8 @@ mod tests {
             "param($text) if ($text -eq 'bad') { throw 'no bad orders' }; $text",
         );
         let given = [
-            (
-                "runtime".to_string(),
-                xcore::settings::Given::Text("powershell".into()),
-            ),
-            (
-                "script".to_string(),
-                xcore::settings::Given::Text(place.path.clone()),
-            ),
+            given("runtime", "powershell"),
+            given("script", place.path.clone()),
         ];
         let opened = UNIT.open(Stage::Receive, &given).expect("opens");
         let refused = opened

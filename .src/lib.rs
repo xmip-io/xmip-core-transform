@@ -123,22 +123,18 @@ mod units {
     }
 
     /// `input` transformed by the standard unit called `name` at receive
-    /// with `given`, a boolean as a boolean and anything else as text.
+    /// with `pairs`, a boolean as a boolean and anything else as text.
     #[cfg(test)]
     pub(crate) fn transformed(
         name: &str,
-        given: &[(&str, &str)],
+        pairs: &[(&str, &str)],
         input: &[u8],
     ) -> Result<Vec<u8>, TransformError> {
-        let given: Vec<(String, Given)> = given
+        let given: Vec<(String, Given)> = pairs
             .iter()
-            .map(|(name, value)| {
-                let value = match *value {
-                    "true" => Given::Boolean(true),
-                    "false" => Given::Boolean(false),
-                    text => Given::Text(text.to_string()),
-                };
-                ((*name).to_string(), value)
+            .map(|(name, value)| match value.parse() {
+                Ok(flag) => ((*name).to_string(), Given::Boolean(flag)),
+                Err(_) => xcore::settings::given(*name, *value),
             })
             .collect();
         let mut output = Vec::new();
