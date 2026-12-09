@@ -15,7 +15,7 @@ Work Process is
 and a node refuses to start a Port or Location that attaches one. The units
 below are built and proven by their own tests and `xmip-core-unit`'s.
 
-The standard transform units, each declared once beside its code as an
+The standard transform units, each declared once beside its code as a
 `xmip-core-node` `unit::Unit`:
 
 | Unit | Does | Settings |
