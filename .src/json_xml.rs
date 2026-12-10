@@ -9,7 +9,7 @@
 //! as they visit, so no document is built: what is held is the element
 //! names open on the way down and one string at a time.
 
-use std::fmt;
+use std::fmt::{self, NumBuffer};
 use std::io::{BufRead, Write};
 
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -57,12 +57,23 @@ impl Out<'_> {
     fn put<E: de::Error>(&mut self, text: &str) -> Result<(), E> {
         self.output
             .write_all(text.as_bytes())
-            .map_err(|failed| E::custom(format!("the XML could not be written: {failed}")))
+            .map_err(|failed| unwritten(&failed))
+    }
+
+    /// A tag or a number, written as it is formatted, never built first.
+    fn formatted<E: de::Error>(&mut self, written: fmt::Arguments<'_>) -> Result<(), E> {
+        self.output
+            .write_fmt(written)
+            .map_err(|failed| unwritten(&failed))
     }
 
     fn text<E: de::Error>(&mut self, text: &str) -> Result<(), E> {
         self.put(&codec::xml::escape(text))
     }
+}
+
+fn unwritten<E: de::Error>(failed: &std::io::Error) -> E {
+    E::custom(format!("the XML could not be written: {failed}"))
 }
 
 /// An XML name, as far as a JSON member's name can be one: a letter or `_`
@@ -135,9 +146,9 @@ impl<'de> DeserializeSeed<'de> for Element<'_, '_, '_> {
 impl Element<'_, '_, '_> {
     fn scalar<E: de::Error>(self, text: &str) -> Result<(), E> {
         let name = named(self.name)?;
-        self.out.put(&format!("<{name}>"))?;
+        self.out.formatted(format_args!("<{name}>"))?;
         self.out.text(text)?;
-        self.out.put(&format!("</{name}>"))
+        self.out.formatted(format_args!("</{name}>"))
     }
 }
 
@@ -157,20 +168,22 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
     }
 
     fn visit_i64<E: de::Error>(self, value: i64) -> Result<(), E> {
-        self.scalar(&value.to_string())
+        self.scalar(value.format_into(&mut NumBuffer::new()))
     }
 
     fn visit_u64<E: de::Error>(self, value: u64) -> Result<(), E> {
-        self.scalar(&value.to_string())
+        self.scalar(value.format_into(&mut NumBuffer::new()))
     }
 
     fn visit_f64<E: de::Error>(self, value: f64) -> Result<(), E> {
-        self.scalar(&value.to_string())
+        let name = named(self.name)?;
+        // A number's text holds nothing XML escapes.
+        self.out.formatted(format_args!("<{name}>{value}</{name}>"))
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<(), E> {
         let name = named(self.name)?;
-        self.out.put(&format!("<{name}/>"))
+        self.out.formatted(format_args!("<{name}/>"))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<(), A::Error> {
@@ -186,7 +199,7 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let name = named::<A::Error>(self.name)?;
-        self.out.put::<A::Error>(&format!("<{name}"))?;
+        self.out.formatted::<A::Error>(format_args!("<{name}"))?;
         let mut opened = false;
         while let Some(key) = map.next_key::<String>()? {
             if let Some(attribute) = key.strip_prefix('@') {
@@ -196,9 +209,11 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
                     )));
                 }
                 let attribute = named::<A::Error>(attribute)?;
-                let value = map.next_value::<Scalar>()?;
-                self.out.put::<A::Error>(&format!(" {attribute}=\""))?;
-                self.out.text::<A::Error>(&value.0)?;
+                self.out
+                    .formatted::<A::Error>(format_args!(" {attribute}=\""))?;
+                map.next_value_seed(Scalar {
+                    out: &mut *self.out,
+                })?;
                 self.out.put::<A::Error>("\"")?;
                 continue;
             }
@@ -207,8 +222,9 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
                 opened = true;
             }
             if key == "#text" {
-                let value = map.next_value::<Scalar>()?;
-                self.out.text::<A::Error>(&value.0)?;
+                map.next_value_seed(Scalar {
+                    out: &mut *self.out,
+                })?;
             } else {
                 map.next_value_seed(Element {
                     name: &key,
@@ -217,7 +233,7 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
             }
         }
         if opened {
-            self.out.put(&format!("</{name}>"))
+            self.out.formatted(format_args!("</{name}>"))
         } else {
             self.out.put("/>")
         }
@@ -311,45 +327,49 @@ impl<'de> Visitor<'de> for Repeated<'_, '_, '_> {
     }
 }
 
-/// A value written as text: an attribute's or `#text`'s.
-struct Scalar(String);
+/// A value written as text where it is read, an attribute's or `#text`'s,
+/// never held.
+struct Scalar<'a, 'b> {
+    out: &'a mut Out<'b>,
+}
 
-impl<'de> de::Deserialize<'de> for Scalar {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ScalarVisitor)
+impl<'de> DeserializeSeed<'de> for Scalar<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-struct ScalarVisitor;
-
-impl Visitor<'_> for ScalarVisitor {
-    type Value = Scalar;
+impl Visitor<'_> for Scalar<'_, '_> {
+    type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("text, a number, a boolean or null")
     }
 
-    fn visit_str<E: de::Error>(self, text: &str) -> Result<Scalar, E> {
-        Ok(Scalar(text.to_string()))
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<(), E> {
+        self.out.text(text)
     }
 
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Scalar, E> {
-        Ok(Scalar(value.to_string()))
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<(), E> {
+        self.out.put(if value { "true" } else { "false" })
     }
 
-    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Scalar, E> {
-        Ok(Scalar(value.to_string()))
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<(), E> {
+        self.out.put(value.format_into(&mut NumBuffer::new()))
     }
 
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Scalar, E> {
-        Ok(Scalar(value.to_string()))
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<(), E> {
+        self.out.put(value.format_into(&mut NumBuffer::new()))
     }
 
-    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Scalar, E> {
-        Ok(Scalar(value.to_string()))
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<(), E> {
+        // A number's text holds nothing XML escapes.
+        self.out.formatted(format_args!("{value}"))
     }
 
-    fn visit_unit<E: de::Error>(self) -> Result<Scalar, E> {
-        Ok(Scalar(String::new()))
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
     }
 }

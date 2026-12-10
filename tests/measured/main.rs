@@ -10,6 +10,8 @@
 //!   millisecond, over the cases `tests/bounded.rs` carries (`content.rs`,
 //!   shared).
 
+// Test code, so the allowances tests have reach the cases it builds.
+#[cfg(test)]
 mod content;
 
 use std::time::{Duration, Instant};
@@ -23,23 +25,22 @@ fn convert_carries_a_small_message_at_once() {
         // The small Message measures the units' own work, as a Message pays
         // it: each step opened once, as a node opens it, and no thread or
         // pipe of the harness's in the figure.
-        let outward = open("Convert", Stage::Receive, &given(case.there)).expect("opens");
-        let inward = open("Convert", Stage::Send, &given(case.back)).expect("opens");
+        let outward =
+            open("Convert", Stage::Receive, &given(case.there)).expect("Convert should open");
+        let inward = open("Convert", Stage::Send, &given(case.back)).expect("Convert should open");
         let message = nothing();
         let mut converted = Vec::new();
-        let rounds: Vec<Duration> = (0..50)
-            .map(|_| {
-                converted.clear();
-                let started = Instant::now();
-                outward
-                    .transform(&message, &mut (case.made)(10), &mut converted)
-                    .expect("there");
-                inward
-                    .transform(&message, &mut &converted[..], &mut Sink::default())
-                    .expect("back");
-                started.elapsed()
-            })
-            .collect();
+        let rounds: Vec<Duration> = Vec::from_fn(50, |_| {
+            converted.clear();
+            let started = Instant::now();
+            outward
+                .transform(&message, &mut (case.made)(10), &mut converted)
+                .expect("the content should convert there");
+            inward
+                .transform(&message, &mut &converted[..], &mut Sink::default())
+                .expect("the content should convert back");
+            started.elapsed()
+        });
         let spread = xcore::latency::spread(&format!("{}, ten records", case.what), rounds);
         assert!(
             spread.fastest_of_five < Duration::from_millis(1),

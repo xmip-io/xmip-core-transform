@@ -14,6 +14,10 @@
 //! code and its dependencies come with the default feature `units`, so the
 //! configuration knows the standard units without linking them.
 
+// Convert walks content a Party sent, as XML, JSON or CSV: no sum on it
+// and no index into it is unchecked (rust-design rule 13).
+#![warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+
 pub mod declaration;
 
 #[cfg(feature = "units")]
@@ -151,11 +155,14 @@ mod units {
             for unit in UNITS {
                 assert!(crate::DECLARATIONS.contains(&unit.declaration));
                 assert!(std::ptr::eq(
-                    super::unit(unit.declaration.name).expect("found"),
+                    super::unit(unit.declaration.name)
+                        .expect("every unit should be found by its name"),
                     unit
                 ));
             }
-            let refused = open("Nothing", Stage::Send, &[]).err().expect("refused");
+            let refused = open("Nothing", Stage::Send, &[])
+                .err()
+                .expect("a unit no crate declares should be refused");
             assert!(refused.to_string().contains("'Nothing'"), "{refused}");
         }
     }

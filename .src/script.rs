@@ -77,7 +77,7 @@ fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
     if !std::path::Path::new(&script).is_file() {
         return Err(format!("{NAME}: the script '{script}' is no file"));
     }
-    let host = Host::start(&script)?;
+    let host = Host::start(&script).map_err(|refused| refused.message)?;
     Ok(Box::new(Scripted {
         script,
         host: Mutex::new(Some(host)),
@@ -85,8 +85,8 @@ fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
 }
 
 /// The runtime's process tree, warm, with its two ends and what it says on
-/// its standard error. Dropped, the tree is ended, and then the drain
-/// joined as `errors` drops, once its pipe has ended with the tree.
+/// its standard error. [`Host::failure`] ends the tree and joins the drain;
+/// dropped, the tree is ended and the drain let go, to end with its pipe.
 struct Host {
     runtime: ProcessTree,
     input: ChildStdin,
@@ -97,7 +97,7 @@ struct Host {
 impl Host {
     /// The runtime started on `script`, once it said the script loaded. A
     /// runtime that does not become a host is ended as it drops.
-    fn start(script: &str) -> Result<Self, String> {
+    fn start(script: &str) -> Result<Self, TransformError> {
         let utf16: Vec<u8> = HOST.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut runtime = ProcessTree::started(
             Command::new(POWERSHELL)
@@ -115,16 +115,22 @@ impl Host {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         )
-        .map_err(|failed| format!("{NAME}: PowerShell (pwsh) cannot be started: {failed}"))?;
+        .map_err(|failed| {
+            TransformError::new(format!(
+                "{NAME}: PowerShell (pwsh) cannot be started: {failed}"
+            ))
+        })?;
         let root = runtime.root();
         let handed = (root.stdin.take(), root.stdout.take(), root.stderr.take());
         let (Some(input), Some(output), Some(errors)) = handed else {
-            return Err(format!(
+            return Err(TransformError::new(format!(
                 "{NAME}: PowerShell's standard streams were not handed over"
-            ));
+            )));
         };
         let errors = StandardError::drained(errors).map_err(|failed| {
-            format!("{NAME}: PowerShell's standard error cannot be drained: {failed}")
+            TransformError::new(format!(
+                "{NAME}: PowerShell's standard error cannot be drained: {failed}"
+            ))
         })?;
         let mut host = Self {
             runtime,
@@ -134,7 +140,9 @@ impl Host {
         };
         if host.number().ok() != Some(0) {
             let why = host.failure();
-            return Err(format!("{NAME}: the script '{script}' did not load: {why}"));
+            return Err(TransformError::new(format!(
+                "{NAME}: the script '{script}' did not load: {why}"
+            )));
         }
         Ok(host)
     }
@@ -146,7 +154,8 @@ impl Host {
     }
 
     /// What the runtime said last on its standard error: its tree is ended,
-    /// and its drain read to the end of the pipe.
+    /// and its drain read to the end of the pipe and joined, a drain that
+    /// panicked told after the words.
     fn failure(&mut self) -> String {
         self.runtime.end();
         self.errors.last_words()
@@ -154,27 +163,31 @@ impl Host {
 
     /// One content handed over and its answer: the new content, or the
     /// script's failure in words.
-    fn call(&mut self, content: &[u8]) -> std::io::Result<Result<Vec<u8>, String>> {
-        let length = u32::try_from(content.len())
-            .map_err(|_| std::io::Error::other("a script takes content of at most 2 GiB"))?;
+    fn call(&mut self, content: &[u8]) -> std::io::Result<Result<Vec<u8>, TransformError>> {
+        // The host reads the length as PowerShell's Int32.
+        let length = i32::try_from(content.len()).map_err(|too_long| {
+            std::io::Error::other(format!(
+                "a script takes content of at most 2 GiB: {too_long}"
+            ))
+        })?;
         self.input.write_all(&length.to_le_bytes())?;
         self.input.write_all(content)?;
         self.input.flush()?;
         let outcome = self.number()?;
-        let length = self.number()?;
-        let mut answer = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        let length = usize::try_from(self.number()?).map_err(std::io::Error::other)?;
+        let mut answer = vec![0u8; length];
         self.output.read_exact(&mut answer)?;
         Ok(if outcome == 0 {
             Ok(answer)
         } else {
-            Err(String::from_utf8_lossy_owned(answer))
+            Err(TransformError::new(String::from_utf8_lossy_owned(answer)))
         })
     }
 }
 
 impl Drop for Host {
-    /// The tree ended before `errors` drops, so its drain is joined on a
-    /// pipe that has ended.
+    /// The tree ended before `errors` drops, so its drain, let go, ends
+    /// with the pipe and is never waited for here.
     fn drop(&mut self) {
         self.runtime.end();
     }
@@ -199,15 +212,20 @@ impl Transform for Scripted {
             .map_err(|failed| TransformError::of_io(NAME, &failed))?;
         let mut host = self.host.locked();
         if host.is_none() {
-            *host = Some(Host::start(&self.script).map_err(TransformError::new)?);
+            *host = Some(Host::start(&self.script)?);
         }
+        // The lock is the runtime's turn: one call at a time over its pipes.
         let answered = host.as_mut().map(|running| running.call(&content));
         let answer = match answered {
-            Some(Ok(answer)) => answer,
+            Some(Ok(answer)) => {
+                drop(host);
+                answer
+            }
             Some(Err(failed)) => {
-                let why = host
-                    .take()
-                    .map_or_else(String::new, |mut ended| ended.failure());
+                // Its tree ended and its drain joined with the lock let go.
+                let ended = host.take();
+                drop(host);
+                let why = ended.map_or_default(|mut ended| ended.failure());
                 return Err(TransformError::new(format!(
                     "{NAME}: the runtime of '{}' ended: {failed}; {why}",
                     self.script
@@ -268,7 +286,7 @@ mod tests {
     fn script(name: &str, body: &str) -> Written {
         let folder = file::temporary::Folder::new(&format!("script-{name}"));
         let place = folder.join("transform.ps1");
-        std::fs::write(&place, body).expect("written");
+        std::fs::write(&place, body).expect("the script should be written into its folder");
         Written {
             path: place.to_string_lossy().into_owned(),
             _folder: folder,
@@ -285,6 +303,10 @@ mod tests {
     fn within<T: Send + 'static>(test: &str, work: impl FnOnce() -> T + Send + 'static) -> T {
         let (told, answer) = std::sync::mpsc::channel();
         let working = std::thread::spawn(move || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a test past HUNG has failed already and no longer listens"
+            )]
             let _ = told.send(work());
         });
         match answer.recv_timeout(HUNG) {
@@ -292,9 +314,11 @@ mod tests {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 panic!("{test}: hung past {HUNG:?}")
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                std::panic::resume_unwind(working.join().expect_err("the work panicked"))
-            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(
+                working
+                    .join()
+                    .expect_err("the work should have panicked, since it never answered"),
+            ),
         }
     }
 
@@ -313,11 +337,11 @@ mod tests {
             "loud",
             "param($text) [Console]::Error.Write('x' * 1MB); [Console]::Error.Flush(); $text",
         );
-        let path = script.path.clone();
+        let path = script.path;
         let said = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             host.failure()
         });
         assert!(said.len() <= SAID, "{} bytes said", said.len());
@@ -341,11 +365,11 @@ mod tests {
             }
             $text",
         );
-        let path = script.path.clone();
+        let path = script.path;
         let said = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             host.failure()
         });
         assert!(said.len() <= SAID, "{} bytes said", said.len());
@@ -372,9 +396,14 @@ mod tests {
         }
         let script = script("unloaded", &body);
         let path = script.path.clone();
-        let refused = within(TEST, move || Host::start(&path).err().expect("refused"));
+        let refused = within(TEST, move || {
+            Host::start(&path)
+                .err()
+                .expect("a script that does not parse should be refused")
+                .message
+        });
         assert!(
-            refused.len() <= SAID + script.path.len() + 64,
+            refused.len() <= SAID.saturating_add(script.path.len()).saturating_add(64),
             "{} bytes",
             refused.len()
         );
@@ -394,24 +423,27 @@ mod tests {
     }
 
     /// The drain ends only when the runtime's standard error does, which
-    /// is when the runtime has ended: nothing left to watch once the host
-    /// is dropped is the runtime ended and its drain joined.
+    /// is when the runtime has ended: nothing left to watch once the host's
+    /// failure is asked and the host dropped is the runtime ended and its
+    /// drain joined.
     #[test]
-    fn dropping_the_host_ends_its_runtime_and_joins_its_drain() {
-        const TEST: &str = "dropping the host ends its runtime and joins its drain";
+    fn ending_the_host_ends_its_runtime_and_joins_its_drain() {
+        const TEST: &str = "ending the host ends its runtime and joins its drain";
         if !powershell_is_there(TEST) {
             return;
         }
         let script = script(
-            "dropped",
+            "ended",
             "param($text) [Console]::Error.Write('x' * 1MB); $text",
         );
-        let path = script.path.clone();
+        let path = script.path;
         let watched = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"order a-1").expect("answered");
-            assert_eq!(answer.as_deref(), Ok(&b"order a-1"[..]));
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host.call(b"order a-1").expect("the runtime should answer");
+            assert_eq!(answer.expect("the script should transform"), b"order a-1");
             let watched = host.errors.watched();
+            let said = host.failure();
+            assert!(said.ends_with("xxx"), "{said:.200}");
             drop(host);
             watched
         });
@@ -425,8 +457,9 @@ mod tests {
 
     /// A process the script starts inherits the runtime's standard error.
     /// Dropping the host ends the runtime's whole tree, so the pipe ends
-    /// with it: the drop and its drain return at once, never waiting for
-    /// the child to end on its own, and the child is gone.
+    /// with it: the drop returns at once and the drain, let go, ends with
+    /// the pipe, never waiting for the child to end on its own, and the
+    /// child is gone.
     #[test]
     fn dropping_the_host_ends_a_process_its_script_started_and_never_waits_for_it() {
         const TEST: &str = "dropping the host ends a process its script started";
@@ -442,14 +475,17 @@ mod tests {
             $child = Start-Process ([Environment]::ProcessPath) $sleep -NoNewWindow -PassThru
             [string] $child.Id",
         );
-        let path = script.path.clone();
+        let path = script.path;
         let (child, dropped, watched) = within(TEST, move || {
-            let mut host = Host::start(&path).expect("loads");
-            let answer = host.call(b"start").expect("answered").expect("started");
+            let mut host = Host::start(&path).expect("the script should load");
+            let answer = host
+                .call(b"start")
+                .expect("the runtime should answer")
+                .expect("the script should start its child");
             let child: u32 = String::from_utf8_lossy(&answer)
                 .trim()
                 .parse()
-                .expect("an id");
+                .expect("the script should answer its child's process id");
             assert!(process_tree::running(child), "the child {child} runs");
             let watched = host.errors.watched();
             let dropping = Instant::now();
@@ -458,8 +494,11 @@ mod tests {
         });
         println!("Script's host dropped while its script's child ran, in {dropped:?}");
         assert!(dropped < ENDED, "the drop took {dropped:?}");
-        assert!(watched.upgrade().is_none(), "the drain still runs");
         let ending = Instant::now();
+        while watched.upgrade().is_some() {
+            assert!(ending.elapsed() < ENDED, "the drain still runs");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         while process_tree::running(child) {
             assert!(ending.elapsed() < ENDED, "the child {child} still runs");
             std::thread::sleep(Duration::from_millis(10));
@@ -470,7 +509,7 @@ mod tests {
     fn javascript_is_refused_by_name_when_the_step_opens() {
         let place = script("javascript", "param($text) $text");
         let given = [("runtime", "javascript"), ("script", place.path.as_str())];
-        let refused = transformed(NAME, &given, b"").expect_err("refused");
+        let refused = transformed(NAME, &given, b"").expect_err("JavaScript should be refused");
         assert!(
             refused.to_string().contains("JavaScript is not a runtime"),
             "{refused}"
@@ -483,14 +522,11 @@ mod tests {
             return;
         }
         let place = script("upper", "param($text) $text.ToUpperInvariant()");
-        let given = [
-            given("runtime", "powershell"),
-            given("script", place.path.clone()),
-        ];
+        let given = [given("runtime", "powershell"), given("script", place.path)];
         let started = Instant::now();
         let opened = UNIT
             .open(Stage::Process, &given)
-            .expect("PowerShell starts");
+            .expect("PowerShell should start");
         let start = started.elapsed();
         let mut rounds = Vec::new();
         for _ in 0..20 {
@@ -498,7 +534,7 @@ mod tests {
             let started = Instant::now();
             opened
                 .transform(&nothing(), &mut &b"order a-1"[..], &mut written)
-                .expect("transformed");
+                .expect("the script should transform");
             rounds.push(started.elapsed());
             assert_eq!(written, b"ORDER A-1");
         }
@@ -522,19 +558,18 @@ mod tests {
             "throw",
             "param($text) if ($text -eq 'bad') { throw 'no bad orders' }; $text",
         );
-        let given = [
-            given("runtime", "powershell"),
-            given("script", place.path.clone()),
-        ];
-        let opened = UNIT.open(Stage::Receive, &given).expect("opens");
+        let given = [given("runtime", "powershell"), given("script", place.path)];
+        let opened = UNIT
+            .open(Stage::Receive, &given)
+            .expect("the step should open");
         let refused = opened
             .transform(&nothing(), &mut &b"bad"[..], &mut Vec::new())
-            .expect_err("refused");
+            .expect_err("a bad order should be refused");
         assert!(refused.to_string().contains("no bad orders"), "{refused}");
         let mut written = Vec::new();
         opened
             .transform(&nothing(), &mut &b"good"[..], &mut written)
-            .expect("still warm");
+            .expect("the runtime should stay warm");
         assert_eq!(written, b"good");
     }
 }

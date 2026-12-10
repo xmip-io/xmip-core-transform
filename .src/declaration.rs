@@ -43,14 +43,16 @@ pub const CONVERT_UNIT: &Declaration = &Declaration {
                 name: "arrays",
                 kind: Kind::Text,
                 presence: Presence::Optional,
-                meaning: "The XML elements written as JSON arrays, their names separated by commas.",
+                meaning: "The XML elements written as JSON arrays, their names separated by \
+                          commas.",
                 applies: Applies::Both,
             },
             Setting {
                 name: "root",
                 kind: Kind::Text,
                 presence: Presence::Optional,
-                meaning: "The XML element the JSON is written inside, where its top object is not one member.",
+                meaning: "The XML element the JSON is written inside, where its top object is \
+                          not one member.",
                 applies: Applies::Both,
             },
             Setting {
@@ -73,7 +75,8 @@ pub const CONVERT_UNIT: &Declaration = &Declaration {
                 name: "columns",
                 kind: Kind::Text,
                 presence: Presence::Optional,
-                meaning: "The CSV columns written, in order and separated by commas; else the first item's members.",
+                meaning: "The CSV columns written, in order and separated by commas; else the \
+                          first item's members.",
                 applies: Applies::Both,
             },
         ],
@@ -98,7 +101,8 @@ pub const STYLESHEET_UNIT: &Declaration = &Declaration {
                 name: "engine",
                 kind: Kind::Text,
                 presence: Presence::Required,
-                meaning: "The XSLT engine the stylesheet is applied by, one the node was built with.",
+                meaning: "The XSLT engine the stylesheet is applied by, one the node was built \
+                          with.",
                 applies: Applies::Both,
             },
             Setting {
@@ -159,18 +163,32 @@ pub const DECLARATIONS: [&Declaration; 3] = [CONVERT_UNIT, STYLESHEET_UNIT, SCRI
 /// way*). JavaScript is refused by name, and no setting allows it.
 #[must_use]
 pub fn script_refusal(runtime: &str) -> Option<String> {
-    match runtime.to_ascii_lowercase().as_str() {
-        "powershell" => None,
-        "javascript" | "js" | "node" | "nodejs" | "ecmascript" | "typescript" => Some(format!(
+    /// JavaScript, by every name it goes by.
+    const JAVASCRIPT: [&str; 6] = [
+        "javascript",
+        "js",
+        "node",
+        "nodejs",
+        "ecmascript",
+        "typescript",
+    ];
+    let is = |word: &str| runtime.eq_ignore_ascii_case(word);
+    if is("powershell") {
+        None
+    } else if JAVASCRIPT.into_iter().any(is) {
+        Some(format!(
             "{SCRIPT}: JavaScript is not a runtime Xmip hosts, and no setting allows it; \
              write the step in PowerShell or as a compiled unit"
-        )),
-        "bash" => Some(format!(
+        ))
+    } else if is("bash") {
+        Some(format!(
             "{SCRIPT}: Bash is decided and not built yet; PowerShell is"
-        )),
-        other => Some(format!(
-            "{SCRIPT}: '{other}' is not a runtime Xmip hosts; PowerShell is"
-        )),
+        ))
+    } else {
+        Some(format!(
+            "{SCRIPT}: '{}' is not a runtime Xmip hosts; PowerShell is",
+            runtime.to_ascii_lowercase()
+        ))
     }
 }
 
@@ -194,7 +212,7 @@ mod tests {
     fn javascript_is_refused_by_name_and_powershell_is_hosted() {
         assert_eq!(script_refusal("PowerShell"), None);
         for word in ["javascript", "JS", "node", "TypeScript"] {
-            let refused = script_refusal(word).expect("refused");
+            let refused = script_refusal(word).expect("JavaScript should be refused");
             assert!(
                 refused.contains("JavaScript is not a runtime Xmip hosts"),
                 "{refused}"
@@ -202,12 +220,12 @@ mod tests {
         }
         assert!(
             script_refusal("bash")
-                .expect("refused")
+                .expect("Bash should be refused until it is built")
                 .contains("not built yet")
         );
         assert!(
             script_refusal("python")
-                .expect("refused")
+                .expect("a runtime Xmip does not host should be refused")
                 .contains("'python'")
         );
     }
