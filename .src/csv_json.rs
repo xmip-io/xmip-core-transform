@@ -3,10 +3,12 @@
 //! CSV has no header. Every value is text, as CSV's are. The records are
 //! the Foundation's walk (`message::record`), read a piece at a time, so a
 //! CSV is never held whole; a record with more or fewer fields than its
-//! header names is refused in words, as the CSV contract refuses it.
+//! header names is refused in words, as the CSV contract refuses it, and so
+//! is a header naming one field twice, which an object cannot.
 
 use std::io::{Read, Write};
 
+use codec::repeat::repeated;
 use message::record::{Delimited, Record, Walked};
 
 use crate::TransformError;
@@ -21,8 +23,8 @@ fn refused(why: impl std::fmt::Display) -> TransformError {
 /// as JSON; its first record names the fields where `header` says so.
 ///
 /// # Errors
-/// A record cannot be cut, a field is not UTF-8, a record's fields do not
-/// match its header, or reading or writing failed.
+/// A record cannot be cut, a field is not UTF-8, the header names a field
+/// twice, a record's fields do not match it, or reading or writing failed.
 pub(crate) fn convert(
     delimited: Delimited,
     header: bool,
@@ -40,6 +42,11 @@ pub(crate) fn convert(
         }
         let fields = fields(delimited, bytes, record)?;
         if header && names.is_none() {
+            if let Some(name) = repeated(fields.iter()).and_then(|at| fields.get(at)) {
+                return Err(refused(format!(
+                    "the header names the field '{name}' twice"
+                )));
+            }
             names = Some(fields);
             return Ok(());
         }

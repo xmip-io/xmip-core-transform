@@ -19,15 +19,26 @@
 //! children each has had, are kept in one buffer between elements.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::ops::Range;
 
+use codec::xml::Event;
 use codec::xml::streamed::{Streamed, Unread};
-use codec::xml::{Event, Tag};
 
 use crate::TransformError;
-use crate::convert::{json_string, keep, kept};
+use crate::convert::{keep, kept};
 use crate::declaration::CONVERT as NAME;
+
+mod attributes;
+mod quotes;
+
+use attributes::attributes;
+use quotes::{Quotes, write_string};
+
+/// How many children's names are compared with one another rather than
+/// through a set.
+const FEW: usize = 16;
 
 /// How far an element has said what it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +60,9 @@ struct Open {
     membered: bool,
     /// Where its children begin in the writer's `children`.
     children_from: usize,
+    /// Its children's names as a set, once they are too many to compare
+    /// each with every one before it.
+    many: Option<HashSet<String>>,
     /// Where its children's names begin in the writer's `names`.
     named_from: usize,
     /// The child named in `arrays` whose array is open: where it is in the
@@ -78,8 +92,9 @@ fn unread(failed: &Unread) -> TransformError {
 /// elements `arrays` names as arrays.
 ///
 /// # Errors
-/// The XML is not well formed, an element repeats unnamed, an element
-/// holds text beside its children, or reading or writing failed.
+/// The XML is not well formed, an attribute is given twice, an element
+/// repeats unnamed, an element holds text beside its children, or reading or
+/// writing failed.
 pub(crate) fn convert(
     arrays: &[String],
     input: &mut dyn BufRead,
@@ -126,39 +141,6 @@ pub(crate) fn convert(
     writer
         .output
         .flush()
-        .map_err(|failed| TransformError::of_io(NAME, &failed))
-}
-
-/// A start tag's attributes, each name as written and each value read as
-/// XML reads it, borrowed from the tag where it needed no reading.
-fn attributes<'a>(tag: &Tag<'a>) -> Result<Vec<(&'a str, Cow<'a, str>)>, TransformError> {
-    tag.attributes()
-        .map(|written| {
-            let written = written.map_err(|failed| refused(format!("an attribute: {failed}")))?;
-            let value = codec::xml::attribute_value(written.value)
-                .map_err(|failed| refused(format!("an attribute's value: {failed}")))?;
-            Ok((written.name, value))
-        })
-        .collect()
-}
-
-/// `text` written to `output` as a JSON string through `buffer`, its quotes
-/// written where `quotes` says so.
-fn write_string(
-    output: &mut dyn Write,
-    buffer: &mut Vec<u8>,
-    text: &str,
-    quotes: Quotes,
-) -> Result<(), TransformError> {
-    buffer.clear();
-    json_string(buffer, text)?;
-    let written = match quotes {
-        Quotes::Both => buffer.as_slice(),
-        // A JSON string is written between its two quotes, always.
-        Quotes::Neither => buffer.strip_circumfix(b"\"", b"\"").unwrap_or_default(),
-    };
-    output
-        .write_all(written)
         .map_err(|failed| TransformError::of_io(NAME, &failed))
 }
 
@@ -255,6 +237,7 @@ impl Writer<'_> {
             form: Form::Undecided,
             membered: false,
             children_from: self.children.len(),
+            many: None,
             named_from: self.names.len(),
             array: None,
             in_text: false,
@@ -288,10 +271,16 @@ impl Writer<'_> {
         }
         let closing = open.array.take().is_some();
         let siblings = self.children.get(open.children_from..).unwrap_or_default();
-        if siblings
-            .iter()
-            .any(|child| kept(&self.names, child) == name)
-        {
+        let mut before = siblings.iter().map(|child| kept(&self.names, child));
+        let again = if siblings.len() < FEW {
+            before.any(|child| child == name)
+        } else {
+            !open
+                .many
+                .get_or_insert_with(|| before.map(str::to_owned).collect())
+                .insert(name.to_owned())
+        };
+        if again {
             let parent = kept(&self.names, &open.name);
             return Err(refused(if repeated {
                 format!("'{name}' repeats under '{parent}' after another element")
@@ -388,12 +377,4 @@ impl Writer<'_> {
             Ok(())
         }
     }
-}
-
-/// Whether a JSON string is written with its quotes, or inside a string
-/// already open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Quotes {
-    Both,
-    Neither,
 }

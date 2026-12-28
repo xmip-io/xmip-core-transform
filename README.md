@@ -35,8 +35,10 @@ a member named for it, an attribute a member named `@` and its name, text
 beside attributes `#text`. A reader that never looks ahead cannot know an element repeats
 until it has written the first, so the elements written as JSON arrays are
 named in `arrays`; an element repeating unnamed is refused in words, never
-written as two members of one name. XML and CSV meet through JSON, in two
-steps.
+written as two members of one name. What would not be well formed is refused
+in words, never written: an attribute given twice, a character XML cannot
+carry, such as U+0001, and a CSV header naming one field twice. XML and CSV
+meet through JSON, in two steps.
 
 **Stylesheet** chooses its engine (the owner, 2026-10-22: *There are many
 XSLT transform engines, versions, let the end user choose*): an engine is a

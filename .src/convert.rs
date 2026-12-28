@@ -232,6 +232,31 @@ mod tests {
     }
 
     #[test]
+    fn what_would_not_be_well_formed_is_refused_never_written() {
+        let twice = refused("json", "xml", &[], "{\"a\":{\"@x\":1,\"@y\":0,\"@x\":2}}");
+        assert!(twice.contains("'@x' of 'a' is given twice"), "{twice}");
+        for json in ["{\"a\":\"b\\u0001\"}", "{\"a\":{\"@x\":\"b\\u0001\"}}"] {
+            let control = refused("json", "xml", &[], json);
+            assert!(control.contains("U+0001 at byte 1"), "{control}");
+        }
+        let twice = refused("xml", "json", &[], "<a x=\"1\" x=\"2\"/>");
+        assert!(twice.contains("the attribute 'x' twice"), "{twice}");
+        let header = refused("csv", "json", &[], "id,note,id\r\n1,2,3\r\n");
+        assert!(header.contains("the field 'id' twice"), "{header}");
+    }
+
+    #[test]
+    fn a_name_repeated_among_very_many_children_is_found_by_looking_at_each_once() {
+        // Compared with every one before it, some 10^10 steps.
+        let children: Vec<String> = (0..100_000).map(|at| format!("<c{at}/>")).collect();
+        let children = children.concat();
+        let json = convert("xml", "json", &[], &format!("<a>{children}</a>"));
+        assert!(json.ends_with(",\"c99999\":\"\"}}"));
+        let repeat = refused("xml", "json", &[], &format!("<a>{children}<c7/></a>"));
+        assert!(repeat.contains("'c7' repeats under 'a'"), "{repeat}");
+    }
+
+    #[test]
     fn csv_is_read_as_json_and_written_back() {
         let csv = "id;note\r\n1;\"two\nlines\"\r\n2;plain\r\n";
         let json = convert("csv", "json", &[("separator", ";")], csv);

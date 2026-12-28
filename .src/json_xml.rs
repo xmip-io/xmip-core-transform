@@ -3,12 +3,15 @@
 //! attribute of the element it is in, `#text` its text, an array the
 //! element repeated, `null` an empty element, and every other value its
 //! text. Attributes come first, as `xml_json` writes them; one after a
-//! child cannot go into a start tag already written, and is refused.
+//! child cannot go into a start tag already written, and is refused, as is
+//! what would not be well-formed XML: an attribute given twice, and a
+//! character XML has no way to write.
 //!
 //! The JSON is read through `serde_json`'s reader with visitors that write
 //! as they visit, so no document is built: what is held is the element
 //! names open on the way down and one string at a time.
 
+use std::collections::HashSet;
 use std::fmt::{self, NumBuffer};
 use std::io::{BufRead, Write};
 
@@ -22,9 +25,10 @@ use crate::declaration::CONVERT as NAME;
 /// holds.
 ///
 /// # Errors
-/// The JSON is not well formed, a name is no XML name, an attribute comes
-/// after a child, the top object holds more than one member and no root
-/// is named, or reading or writing failed.
+/// The JSON is not well formed, a name is no XML name, a text holds a
+/// character XML cannot carry, an attribute is given twice or comes after a
+/// child, the top object holds more than one member and no root is named,
+/// or reading or writing failed.
 pub(crate) fn convert(
     root: Option<&str>,
     input: &mut dyn BufRead,
@@ -68,6 +72,7 @@ impl Out<'_> {
     }
 
     fn text<E: de::Error>(&mut self, text: &str) -> Result<(), E> {
+        let text = codec::xml::expressible(text).map_err(E::custom)?;
         self.put(&codec::xml::escape(text))
     }
 }
@@ -201,6 +206,7 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
         let name = named::<A::Error>(self.name)?;
         self.out.formatted::<A::Error>(format_args!("<{name}"))?;
         let mut opened = false;
+        let mut given = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
             if let Some(attribute) = key.strip_prefix('@') {
                 if opened {
@@ -209,6 +215,11 @@ impl<'de> Visitor<'de> for Element<'_, '_, '_> {
                     )));
                 }
                 let attribute = named::<A::Error>(attribute)?;
+                if !given.insert(attribute.to_owned()) {
+                    return Err(de::Error::custom(format!(
+                        "the attribute '{key}' of '{name}' is given twice"
+                    )));
+                }
                 self.out
                     .formatted::<A::Error>(format_args!(" {attribute}=\""))?;
                 map.next_value_seed(Scalar {
