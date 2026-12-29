@@ -84,7 +84,7 @@ pub(crate) fn nothing() -> message::Message {
     message::Message::received(
         xcore::MessageId::new(1),
         Vec::new(),
-        context::MessageContext::new(),
+        context::Context::new(),
         message::MessageTreatment::BUSINESS,
     )
 }

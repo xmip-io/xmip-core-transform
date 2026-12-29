@@ -121,7 +121,7 @@ mod units {
         Message::received(
             xcore::MessageId::new(1),
             Vec::new(),
-            context::MessageContext::new(),
+            context::Context::new(),
             message::MessageTreatment::BUSINESS,
         )
     }
