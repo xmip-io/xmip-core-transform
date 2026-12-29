@@ -1,0 +1,35 @@
+[package]
+name = "xmip-core-transform-xslt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/xmip-io/xmip-core-transform"
+description = "Xmip's own XSLT engine: XSLT 3.0, and 2.0 and 1.0, a stylesheet compiled once for every thread, includes read from beside it and never over a network. A xmip-core-transform technology."
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# A Technology depends on its parent Capability (repository-model.md): the
+# engine trait it implements is transform's.
+transform = { workspace = true }
+# The estate's one XML reader: what it refuses the engine never sees.
+codec = { workspace = true, features = ["model"] }
+# XSLT 3.0, from the fork the root's Cargo.toml names.
+xml_engine = { workspace = true, features = ["xslt"] }
+
+[dev-dependencies]
+# A test's own temporary folder (`file::temporary`); for the tests only.
+file = { workspace = true, features = ["test-support"] }
+# The one latency spread the estate's tests measure with.
+xcore = { workspace = true, features = ["test-support"] }
+
+[[test]]
+name = "measured"
+path = "tests/measured/main.rs"
+# Timed alone by the landing, never among the other tests.
+test = false
+
+[lints]
+workspace = true

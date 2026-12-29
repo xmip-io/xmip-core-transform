@@ -82,7 +82,7 @@ pub fn open(
             )
         })?;
     let place = values.text("stylesheet");
-    let stylesheet = std::fs::read_to_string(place)
+    let stylesheet = codec::xml::file(std::path::Path::new(place))
         .map_err(|failed| format!("{NAME}: the stylesheet '{place}' cannot be read: {failed}"))?;
     let version = match values.optional_text("version") {
         Some(version) => version,
