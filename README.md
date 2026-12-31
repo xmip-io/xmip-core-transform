@@ -9,11 +9,9 @@ neither (ADR-0013). It may run at receive, at process and at send, while
 assignment is done by a Work Process alone; it does not decide acceptance —
 that is the Contract's — and does not move bytes.
 
-No node runs a transform unit yet: a Transformation on a Port, Location or
-Work Process is
-[decided, not built](../../../../doc/architecture/estate-map.md#artifact-steps),
-and a node refuses to start a Port or Location that attaches one. The units
-below are built and proven by their own tests and `xmip-core-unit`'s.
+A node opens every Transformation its Ports and Locations attach as it
+starts, and refuses to start where one does not open
+([built, in the assembled service](../../../../doc/architecture/estate-map.md#artifact-steps)).
 
 The standard transform units, each declared once beside its code as a
 `xmip-core-node` `unit::Unit`:
