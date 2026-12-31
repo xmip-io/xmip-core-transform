@@ -45,7 +45,7 @@ pub use units::*;
 mod units {
     use std::io::{Read, Write};
 
-    use message::Message;
+    use message::XmipMessage;
     use xcore::settings::Given;
 
     use crate::Stage;
@@ -73,7 +73,7 @@ mod units {
         /// be written as what the unit writes; or reading or writing failed.
         fn transform(
             &self,
-            message: &Message,
+            message: &XmipMessage,
             input: &mut dyn Read,
             output: &mut dyn Write,
         ) -> Result<(), TransformError>;
@@ -117,12 +117,12 @@ mod units {
 
     /// A Message of nothing, for a unit's tests: the unit reads its input.
     #[cfg(test)]
-    pub(crate) fn nothing() -> Message {
-        Message::received(
-            xcore::MessageId::new(1),
+    pub(crate) fn nothing() -> XmipMessage {
+        XmipMessage::received(
+            xcore::XmipMessageId::new(1),
             Vec::new(),
             context::Context::new(),
-            message::MessageTreatment::BUSINESS,
+            message::XmipMessageTreatment::BUSINESS,
         )
     }
 

@@ -32,7 +32,7 @@ use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use xcore::lock::Locked;
 
-use message::Message;
+use message::XmipMessage;
 
 use crate::declaration::{SCRIPT as NAME, SCRIPT_UNIT, script_refusal as refusal};
 use crate::{Stage, Transform, TransformError, TransformUnit, Values};
@@ -202,7 +202,7 @@ struct Scripted {
 impl Transform for Scripted {
     fn transform(
         &self,
-        _: &Message,
+        _: &XmipMessage,
         input: &mut dyn Read,
         output: &mut dyn Write,
     ) -> Result<(), TransformError> {

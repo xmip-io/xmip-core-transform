@@ -80,12 +80,12 @@ pub(crate) fn given(settings: &[(&str, &str)]) -> Vec<(String, Given)> {
         .collect()
 }
 
-pub(crate) fn nothing() -> message::Message {
-    message::Message::received(
-        xcore::MessageId::new(1),
+pub(crate) fn nothing() -> message::XmipMessage {
+    message::XmipMessage::received(
+        xcore::XmipMessageId::new(1),
         Vec::new(),
         context::Context::new(),
-        message::MessageTreatment::BUSINESS,
+        message::XmipMessageTreatment::BUSINESS,
     )
 }
 

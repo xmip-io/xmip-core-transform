@@ -17,7 +17,7 @@
 
 use std::io::{Read, Write};
 
-use message::Message;
+use message::XmipMessage;
 
 pub use crate::declaration::{STYLESHEET as NAME, STYLESHEET_UNIT as DECLARATION};
 use crate::{Stage, Transform, TransformError, Values};
@@ -124,7 +124,7 @@ struct Stylesheet {
 impl Transform for Stylesheet {
     fn transform(
         &self,
-        _: &Message,
+        _: &XmipMessage,
         input: &mut dyn Read,
         output: &mut dyn Write,
     ) -> Result<(), TransformError> {

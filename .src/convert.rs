@@ -9,7 +9,7 @@ use std::ops::Range;
 
 use xcore::kept::{Kept, Reading, Writing};
 
-use message::Message;
+use message::XmipMessage;
 use message::record::Delimited;
 
 use crate::declaration::{CONVERT as NAME, CONVERT_UNIT};
@@ -85,7 +85,7 @@ fn open(_: Stage, values: &Values) -> Result<Box<dyn Transform>, String> {
 impl Transform for Convert {
     fn transform(
         &self,
-        _: &Message,
+        _: &XmipMessage,
         input: &mut dyn Read,
         output: &mut dyn Write,
     ) -> Result<(), TransformError> {
