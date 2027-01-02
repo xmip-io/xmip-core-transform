@@ -46,6 +46,7 @@ mod units {
     use std::io::{Read, Write};
 
     use message::XmipMessage;
+    use stream::BaseStream;
     use xcore::settings::Given;
 
     use crate::Stage;
@@ -77,6 +78,24 @@ mod units {
             input: &mut dyn Read,
             output: &mut dyn Write,
         ) -> Result<(), TransformError>;
+
+        /// As [`Transform::transform`], reading `content`, a Stream in UTF-8:
+        /// what a node calls. A unit that reads a document whole takes the one
+        /// the steps before it parsed (`BaseStream::form`).
+        ///
+        /// # Errors
+        /// As [`Transform::transform`], and where the Stream cannot be read.
+        fn transform_stream(
+            &self,
+            message: &XmipMessage,
+            content: &BaseStream,
+            output: &mut dyn Write,
+        ) -> Result<(), TransformError> {
+            let mut input = content
+                .reader()
+                .map_err(|failed| TransformError::of_io("the Stream", &failed))?;
+            self.transform(message, &mut input, output)
+        }
     }
 
     /// A standard transform unit, linked: its declaration and how it opens.

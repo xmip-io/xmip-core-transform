@@ -18,6 +18,7 @@
 use std::io::{Read, Write};
 
 use message::XmipMessage;
+use stream::BaseStream;
 
 pub use crate::declaration::{STYLESHEET as NAME, STYLESHEET_UNIT as DECLARATION};
 use crate::{Stage, Transform, TransformError, Values};
@@ -50,6 +51,19 @@ pub trait CompiledStylesheet: Send + Sync {
     /// # Errors
     /// The document is not XML, or the stylesheet fails on it, in words.
     fn apply(&self, input: &mut dyn Read, output: &mut dyn Write) -> Result<(), TransformError>;
+
+    /// As [`CompiledStylesheet::apply`], of `content`: an engine over the
+    /// model the estate parses XML into takes the document the steps before
+    /// it parsed (`BaseStream::form`).
+    ///
+    /// # Errors
+    /// As [`CompiledStylesheet::apply`], and where the Stream cannot be read.
+    fn apply_to(&self, content: &BaseStream, output: &mut dyn Write) -> Result<(), TransformError> {
+        let mut input = content
+            .reader()
+            .map_err(|failed| TransformError::of_io("the Stream", &failed))?;
+        self.apply(&mut input, output)
+    }
 }
 
 /// Open the unit for a step at `stage` with `values`, through one of
@@ -117,6 +131,15 @@ fn declared_version(stylesheet: &str) -> Option<&str> {
     }
 }
 
+/// What the engine refused, named by the unit.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "a map_err adapter: the error is handed over by value"
+)]
+fn said(refused: TransformError) -> TransformError {
+    TransformError::new(format!("{NAME}: {refused}"))
+}
+
 struct Stylesheet {
     compiled: Box<dyn CompiledStylesheet>,
 }
@@ -128,8 +151,15 @@ impl Transform for Stylesheet {
         input: &mut dyn Read,
         output: &mut dyn Write,
     ) -> Result<(), TransformError> {
-        self.compiled
-            .apply(input, output)
-            .map_err(|refused| TransformError::new(format!("{NAME}: {refused}")))
+        self.compiled.apply(input, output).map_err(said)
+    }
+
+    fn transform_stream(
+        &self,
+        _: &XmipMessage,
+        content: &BaseStream,
+        output: &mut dyn Write,
+    ) -> Result<(), TransformError> {
+        self.compiled.apply_to(content, output).map_err(said)
     }
 }

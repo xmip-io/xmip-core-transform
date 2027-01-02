@@ -14,7 +14,7 @@ path = ".src/lib.rs"
 # The units' code and what it is built on. Without it the crate is its units'
 # declarations alone, which configure reads the standard module by.
 default = ["units"]
-units = ["dep:message", "dep:codec", "dep:serde", "dep:serde_json", "dep:windows-sys", "dep:libc"]
+units = ["dep:message", "dep:stream", "dep:codec", "dep:serde", "dep:serde_json", "dep:windows-sys", "dep:libc"]
 
 [dependencies]
 # The error is declared once, in core (ADR-0037), and a unit's settings in
@@ -25,6 +25,7 @@ xcore = { workspace = true }
 node = { workspace = true }
 # The Message transformed, and the Foundation's walk of delimited records.
 message = { workspace = true, optional = true }
+stream = { workspace = true, optional = true }
 # XML read a piece at a time by the estate's one XML reader, its escaping,
 # and Base 64, spelled once for the estate.
 codec = { workspace = true, optional = true }

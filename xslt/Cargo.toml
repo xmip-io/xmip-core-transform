@@ -14,6 +14,7 @@ path = "src/lib.rs"
 # A Technology depends on its parent Capability (repository-model.md): the
 # engine trait it implements is transform's.
 transform = { workspace = true }
+stream = { workspace = true }
 # The estate's one XML reader: what it refuses the engine never sees.
 codec = { workspace = true, features = ["model"] }
 # XSLT 3.0, from the fork the root's Cargo.toml names.

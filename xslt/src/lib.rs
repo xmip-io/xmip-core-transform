@@ -25,10 +25,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use codec::xml::model;
+use codec::xml::tree::Refused;
+use stream::BaseStream;
 use transform::TransformError;
 use transform::stylesheet::{CompiledStylesheet, StylesheetEngine};
 use xml_engine::xslt::{Stylesheet, Transformation};
-use xml_engine::{EvaluationLimits, Resources};
+use xml_engine::{Document, EvaluationLimits, Resources};
 
 /// The engine, as a step's `engine` names it: `xmip`.
 #[derive(Debug)]
@@ -76,11 +78,32 @@ impl CompiledStylesheet for Compiled {
         input.read_to_string(&mut source).map_err(|failed| {
             TransformError::new(format!("the document is not UTF-8 text: {failed}"))
         })?;
-        let read = model::sent(&source)
+        let read = model::sent(&source).map_err(|refused| not_a_document(&refused))?;
+        self.applied(&read, &source, output)
+    }
+
+    fn apply_to(&self, content: &BaseStream, output: &mut dyn Write) -> Result<(), TransformError> {
+        let text = content
+            .text()
             .map_err(|refused| TransformError::new(format!("the document: {refused}")))?;
+        let read = content
+            .form(|_| model::sent(text))
+            .map_err(|refused| not_a_document(&refused))?;
+        self.applied(&read, text, output)
+    }
+}
+
+impl Compiled {
+    /// The stylesheet over `read`, parsed of `source`, written to `output`.
+    fn applied(
+        &self,
+        read: &Document,
+        source: &str,
+        output: &mut dyn Write,
+    ) -> Result<(), TransformError> {
         let results = Transformation::new(&self.compiled)
             .resources(Arc::clone(&self.beside))
-            .limits(EvaluationLimits::default().max_steps(model::steps(&source, 10_000)))
+            .limits(EvaluationLimits::default().max_steps(model::steps(source, 10_000)))
             .text_results(true)
             .max_stack_bytes(STACK)
             .source(read.root())
@@ -108,6 +131,10 @@ impl CompiledStylesheet for Compiled {
 /// The engine's own 256 MiB doubled what a small document costs (measured
 /// 2026-12-29).
 const STACK: usize = 32 << 20;
+
+fn not_a_document(refused: &Refused) -> TransformError {
+    TransformError::new(format!("the document: {refused}"))
+}
 
 /// What the engine refused, in its own words.
 fn said(failed: impl std::fmt::Display) -> TransformError {

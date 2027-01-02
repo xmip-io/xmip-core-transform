@@ -3,7 +3,9 @@
 Transformation: one Message's content into a new Message's (the owner,
 2026-10-22: *A transformation is not a prepare, just so we are clear*). A
 transform unit reads the Stream of the section it transforms a piece at a
-time and writes the new content as it goes; the runtime is to keep what it
+time and writes the new content as it goes; one that reads a document whole, as a
+stylesheet does, takes the one a step before it parsed
+(`Transform::transform_stream`); the runtime is to keep what it
 wrote as the new Stream and make the new Message generation over it, editing
 neither (ADR-0013). It may run at receive, at process and at send, while
 assignment is done by a Work Process alone; it does not decide acceptance —
