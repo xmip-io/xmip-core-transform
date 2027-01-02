@@ -85,14 +85,9 @@ pub fn open(
         .iter()
         .find(|engine| engine.name() == named)
         .ok_or_else(|| {
-            let linked: Vec<&str> = engines.iter().map(|engine| engine.name()).collect();
             format!(
                 "{NAME}: no XSLT engine called '{named}' is in this node; it has {}",
-                if linked.is_empty() {
-                    "none".to_string()
-                } else {
-                    linked.join(", ")
-                }
+                xcore::listed(engines.iter().map(|engine| engine.name()))
             )
         })?;
     let place = values.text("stylesheet");
